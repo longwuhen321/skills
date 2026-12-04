@@ -438,6 +438,116 @@ class TestPipeline(unittest.TestCase):
         self.assertNotIn('print("protected")', source_texts)
         self.assertIn('Visible paragraph.', source_texts)
 
+    def test_extract_nested_list_continuations_are_visible(self):
+        self.src.write_text(
+            '# Lists\n\n'
+            '1. Outer item\n\n'
+            '   - Nested first line\n'
+            '     Nested continuation is visible.\n'
+            '10. Two digit item\n\n'
+            '    1. Inner ordered item\n'
+            '       Ordered continuation is visible.\n'
+            '    2. Second nested item\n',
+            encoding='utf-8',
+        )
+        self._configure()
+        state, _blocks = self._extract()
+        data = json.loads(state.read_text(encoding='utf-8'))
+        visible = '\n'.join(unit['source_text'] for unit in data['units'])
+        for text in (
+            'Nested continuation is visible.',
+            'Inner ordered item',
+            'Ordered continuation is visible.',
+            'Second nested item',
+        ):
+            self.assertIn(text, visible)
+
+    def test_extract_keeps_real_code_inside_and_outside_lists_protected(self):
+        self.src.write_text(
+            '# Lists and code\n\n'
+            '- Outer item\n\n'
+            '      print("list code")\n\n'
+            '  ~~~lua\n'
+            '  return "fenced code"\n'
+            '  ~~~\n\n'
+            'Outside paragraph.\n\n'
+            '    print("top level code")\n',
+            encoding='utf-8',
+        )
+        self._configure()
+        state, _blocks = self._extract()
+        data = json.loads(state.read_text(encoding='utf-8'))
+        visible = '\n'.join(unit['source_text'] for unit in data['units'])
+        self.assertIn('Outer item', visible)
+        self.assertIn('Outside paragraph.', visible)
+        self.assertNotIn('print("list code")', visible)
+        self.assertNotIn('return "fenced code"', visible)
+        self.assertNotIn('print("top level code")', visible)
+
+    def test_nested_list_identity_render_preserves_source_bytes(self):
+        source = (
+            '# Lists\r\n\r\n'
+            '10. Outer item\r\n\r\n'
+            '    1. Nested item with **emphasis** and $x$.\r\n'
+            '       Continuation with `code` and [link](https://example.com).\r\n'
+            '    2. Next item\r\n'
+        ).encode('utf-8')
+        self.src.write_bytes(source)
+        self._configure()
+        state, _blocks = self._extract(self.task / 'state.json', self.task / 'blocks.json')
+        data = json.loads(state.read_text(encoding='utf-8'))
+        self.assertTrue(any(
+            'Continuation with' in unit['source_text'] for unit in data['units']
+        ))
+        self._plan(state)
+        self._write_output()
+        manifest = self.task / 'run' / 'manifest.json'
+        r = run_pipeline('validate-block', state, manifest, 'block-0001')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        translations = self.task / 'translations.json'
+        r = run_pipeline('merge-blocks', state, manifest, translations)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        candidate = self.task / 'candidate.md'
+        r = run_pipeline('render', state, translations, candidate)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = run_pipeline('verify', state, translations, candidate)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(candidate.read_bytes(), source)
+
+    def test_adjacent_linked_images_do_not_pair_alt_underscores_across_labels(self):
+        self.src.write_text(
+            '# Images\n\n'
+            '[![../_images/first.png](first.png)](https://example.com/first)\n'
+            '[![../_images/second_file.png](second_file.png)](https://example.com/second)\n',
+            encoding='utf-8',
+        )
+        _state, _manifest, _translations, candidate, _review = self._complete_task()
+        self.assertEqual(candidate.read_bytes(), self.src.read_bytes())
+
+    def test_emphasis_pair_scopes_preserve_valid_link_nesting(self):
+        self.src.write_text(
+            '# Nested formatting\n\n'
+            '**Outer [*inner*](https://example.com) tail**.\n',
+            encoding='utf-8',
+        )
+        _state, _manifest, _translations, candidate, _review = self._complete_task()
+        self.assertEqual(candidate.read_bytes(), self.src.read_bytes())
+
+    def test_emphasis_pair_scopes_still_reject_crossed_markers(self):
+        self.src.write_text('# Pairs\n\n**bold** and *italic*.\n', encoding='utf-8')
+        self._configure()
+        state, _blocks = self._extract(self.task / 'state.json', self.task / 'blocks.json')
+        data = json.loads(state.read_text(encoding='utf-8'))
+        unit = next(u for u in data['units'] if u['kind'] == 'text')
+        markers = [t['marker'] for t in unit['tokens'] if t['kind'] == 'format']
+        self.assertEqual(len(markers), 4)
+        crossed = markers[0] + 'bold' + markers[2] + 'italic' + markers[1] + 'tail' + markers[3]
+        self._plan(state)
+        self._write_output(lambda text: text.replace(unit['template'], crossed))
+        r = run_pipeline('validate-block', state, self.task / 'run' / 'manifest.json', 'block-0001')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('crossed protected marker pairs', r.stderr)
+
     def test_extract_accepts_marker_inside_inline_code(self):
         self._configure()
         src = self.root / 'markers.md'

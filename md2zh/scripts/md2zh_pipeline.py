@@ -731,6 +731,7 @@ def protected_line_indexes(lines: Sequence[Dict[str, Any]]) -> set:
     fence_length = 0
     display_marker = ""
     html_end = ""
+    list_content_indents: List[int] = []
     for index, line in enumerate(lines):
         if index in protected:
             continue
@@ -761,7 +762,29 @@ def protected_line_indexes(lines: Sequence[Dict[str, Any]]) -> set:
             fence_char = fence.group(1)[0]
             fence_length = len(fence.group(1))
             continue
-        if re.match(r"^(?: {4,}| {0,3}\t)", container_content):
+        # Indentation inside an unquoted list is relative to its content column.
+        # Quoted containers retain their existing protection behavior.
+        indented_content = container_content
+        if re.match(r" {0,3}>", content):
+            list_content_indents.clear()
+        else:
+            expanded = container_content.expandtabs(4)
+            indentation = len(expanded) - len(expanded.lstrip(" "))
+            if stripped:
+                while list_content_indents and indentation < list_content_indents[-1]:
+                    list_content_indents.pop()
+                parent_indent = list_content_indents[-1] if list_content_indents else 0
+                marker = re.match(r" *(?:[-+*]|\d+[.)]) +", expanded)
+                if (
+                    marker
+                    and indentation - parent_indent < 4
+                    and not THEMATIC_BREAK_RE.match(container_content)
+                ):
+                    list_content_indents.append(marker.end())
+            else:
+                parent_indent = list_content_indents[-1] if list_content_indents else 0
+            indented_content = expanded[parent_indent:]
+        if re.match(r"^(?: {4,}| {0,3}\t)", indented_content):
             protected.add(index)
             continue
         if stripped.startswith("$$") and stripped.count("$$") == 1:
@@ -1105,11 +1128,12 @@ def inline_template(
 
     template = scan(source_text)
     pair_number = 0
-    format_stacks: Dict[str, List[Dict[str, str]]] = {}
+    format_stacks: Dict[Tuple[str, Tuple[str, ...]], List[Dict[str, str]]] = {}
     structure_stack: List[Dict[str, str]] = []
     for token in tokens:
         if token["kind"] == "format":
-            stack = format_stacks.setdefault(token["value"], [])
+            scope = tuple(opener["marker"] for opener in structure_stack)
+            stack = format_stacks.setdefault((token["value"], scope), [])
             if stack:
                 opener = stack.pop()
                 pair_number += 1

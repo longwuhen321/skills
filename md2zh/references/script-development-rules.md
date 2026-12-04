@@ -17,6 +17,8 @@
 | 源哈希与分块指纹 | `extract` / `plan_blocks` / `state_block_surface` | state、manifest、输入块绑定源 SHA-256 与计划指纹；源或计划变化时拒绝复用旧结果 |
 | SEG 表面契约 | `translation_block_surface` / `parse_block_surface` | SEG 行必须原样、顺序不变；每段译文非空，无空白段、错位标记或尾部额外内容 |
 | PROTECT 完整性 | `validate_translated_template` | 每个保护标记恰好一次，成对标记顺序和嵌套不交叉，未知标记不得残留 |
+| 配对作用域 | `protect_fragment` | 强调配对按链接/图片标签作用域隔离；标签外合法强调可包住完整链接，交叉配对仍由原验证器拒绝 |
+| 列表容器缩进 | `protected_line_indexes` | 非引用列表按正文列计算相对缩进；嵌套列表正文和续行可译，真正缩进代码仍保护；引用容器保持既有行为 |
 | Markdown 语法防注入 | `validate_no_introduced_syntax` | 译文不得增加危险标记、模板语法或块级 Markdown；不要放宽为仅检查首行 |
 | 单块失败隔离 | `validate_block` / manifest | 未接受块最多初始尝试加两轮修正；已接受块不重跑，显式 `--replace-accepted` 才能修订 |
 | 完整合并 | `merge_blocks` | 所有块 accepted、unit ID 完整唯一；额外翻译与 accepted spans 键集合完全一致 |
