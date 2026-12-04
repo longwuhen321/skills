@@ -44,8 +44,10 @@ from common import (SKILL_ROOT, build_block_template, build_toc_macro,
                     normalize_heading_inline_math, request_with_retry,
                     validate_toc_macro_parameters)
 from debug_utils import cleanup_debug
+from gliffy_diagrams import mermaid_blocks, publish_diagrams, published_view_matches, same_storage
 from math_compat import MathCompatibilityError, normalize_math_storage
-from md_preflight import (PreflightRun, validate_storage, apply_review_fixes,
+from md_preflight import (FENCED_CODE, PreflightRun, markdown_code_spans,
+                          validate_storage, apply_review_fixes,
                           block_review, REVIEW_CLEAN, REVIEW_FIXABLE,
                           REVIEW_BLOCKED)
 
@@ -640,45 +642,37 @@ class MarkdownImporter:
 
     def _protect_code_spans(self, md_content):
         """保护所有代码区域（围栏代码块 + 行内代码），替换为占位符"""
-        code_spans = []
-        count = 0
-
-        def replace_fenced(match):
-            nonlocal count
-            code_spans.append(('fenced', match.group(0)))
-            count += 1
-            return f'<!-- CODE_FENCED_{count}_{self._token} -->'
-
-        def replace_inline_code(match):
-            nonlocal count
-            code_spans.append(('inline', match.group(0)))
-            count += 1
-            return f'<!-- CODE_INLINE_{count}_{self._token} -->'
-
-        patterns = [
-            (r'```.*?```', replace_fenced, re.DOTALL),
-            (r'``.+?``', replace_inline_code, 0),
-            (r'`[^`\n]+`', replace_inline_code, 0),
-        ]
-
-        protected = md_content
-        for pattern, repl, flags in patterns:
-            protected = re.sub(pattern, repl, protected, flags=flags)
-
-        return protected, code_spans
+        code_spans, parts = [], []
+        cursor = 0
+        for kind, match in markdown_code_spans(md_content):
+            parts.append(md_content[cursor:match.start()])
+            if kind == 'latex':
+                parts.append(match['indent'] + '$$\n' + match['body'] + '$$')
+            else:
+                code_spans.append((kind, match.group()))
+                placeholder = f'<!-- CODE_{kind.upper()}_{len(code_spans)}_{self._token} -->'
+                parts.append((match['indent'] or '') + placeholder)
+            cursor = match.end()
+        parts.append(md_content[cursor:])
+        return ''.join(parts), code_spans
 
     def _convert_protected_code_to_html(self, code_spans):
-        """将受保护的 Markdown 代码片段分别通过 markdown2 转换为 HTML"""
+        """Build fenced macros directly from Markdown, before any HTML highlighting."""
         converted = {}
-        for ctype, original in code_spans:
-            if ctype == 'fenced':
-                html = markdown2.markdown(original, extras=["fenced-code-blocks"])
+        for kind, original in code_spans:
+            if kind == 'fenced':
+                match = FENCED_CODE.fullmatch(original)
+                info = match['info'].strip().split()
+                language = info[0] if info else ''
+                body = match['body'].replace('\r\n', '\n')
+                if match['indent']:
+                    # List/footnote indentation is structural, indentation below it is code.
+                    body = re.sub('^' + re.escape(match['indent']), '', body, flags=re.MULTILINE)
+                converted[original] = self._code_macro(language, body, fenced=True)
             else:
-                html = markdown2.markdown(original)
-            html = html.strip()
-            # 剥离 markdown2 添加的外层 <p>...</p> 包裹
-            html = re.sub(r'^<p>(.*)</p>\s*$', r'\1', html, flags=re.DOTALL)
-            converted[original] = html
+                rendered = markdown2.markdown(original).strip()
+                converted[original] = re.sub(
+                    r'^<p>(.*)</p>\s*$', r'\1', rendered, flags=re.DOTALL)
         return converted
 
     def _restore_code_spans(self, html_content, code_spans, converted_code_html):
@@ -690,6 +684,8 @@ class MarkdownImporter:
             else:
                 placeholder = f'<!-- CODE_INLINE_{i+1}_{self._token} -->'
             html = converted_code_html.get(original, '')
+            if ctype == 'fenced':
+                restored = restored.replace('<p>' + placeholder + '</p>', html)
             restored = restored.replace(placeholder, html)
         return restored
 
@@ -815,8 +811,7 @@ class MarkdownImporter:
 
         return ''.join(result_parts)
 
-    def _convert_code_blocks(self, html_content):
-        """将 Markdown 围栏代码块转换为 Confluence code 宏"""
+    def _code_macro(self, language, content, count_text=None, *, fenced=False):
         language_map = {
             'c': 'cpp', 'c++': 'cpp', 'cpp': 'cpp',
             'c#': 'csharp', 'csharp': 'csharp',
@@ -828,7 +823,31 @@ class MarkdownImporter:
             'rb': 'ruby', 'php': 'php', 'go': 'go',
             'rust': 'rust', 'rs': 'rust'
         }
+        if count_text is None:
+            count_text = content
+        lines = count_text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+        nonblank = [i for i, line in enumerate(lines) if line.strip()]
+        line_count = nonblank[-1] - nonblank[0] + 1 if nonblank else 0
+        collapse = 'true' if line_count > self.code_collapse_threshold else 'false'
+        mapped = language_map.get(language.lower(), 'none')
+        title = ''
+        if fenced and language.lower() == 'mermaid':
+            title = '<ac:parameter ac:name="title">Mermaid</ac:parameter>'
+        elif fenced and mapped == 'none' and language.lower() not in ('', 'none', 'text', 'plain', 'plaintext'):
+            title = f'<ac:parameter ac:name="title">{html.escape(language)}</ac:parameter>'
+        # CDATA is already literal. Only the CDATA terminator needs splitting.
+        cdata = content.replace(']]>', ']]]]><![CDATA[>')
+        return (
+            f'<ac:structured-macro ac:name="code">{title}'
+            f'<ac:parameter ac:name="language">{mapped}</ac:parameter>'
+            f'<ac:parameter ac:name="theme">Confluence</ac:parameter>'
+            f'<ac:parameter ac:name="linenumbers">false</ac:parameter>'
+            f'<ac:parameter ac:name="collapse">{collapse}</ac:parameter>'
+            f'<ac:plain-text-body><![CDATA[{cdata}]]></ac:plain-text-body>'
+            '</ac:structured-macro>')
 
+    def _convert_code_blocks(self, html_content):
+        """Convert HTML pre/code blocks supplied separately from Markdown fences."""
         pattern = re.compile(
             r'(?:<div class="codehilite">\s*)?'
             r'<pre>(?:<span[^>]*></span>)?<code(?: class="language-(.*?)")?>(.*?)</code></pre>'
@@ -837,25 +856,10 @@ class MarkdownImporter:
         )
 
         def replace_code(match):
-            lang = match.group(1)
-            code_content = html.unescape(match.group(2))
-            # 仅为计数提取代码文本，排除高亮标签；不修剪或重写代码正文。
-            code_text = BeautifulSoup(match.group(2), 'html.parser').get_text()
-            lines = code_text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
-            nonblank = [i for i, line in enumerate(lines) if line.strip()]
-            line_count = nonblank[-1] - nonblank[0] + 1 if nonblank else 0
-            collapse = 'true' if line_count > self.code_collapse_threshold else 'false'
-            confluence_lang = language_map.get(lang.lower(), 'none') if lang else 'none'
-            code_content = code_content.replace('\\', '&#92;').replace(']]>', ']]]]><![CDATA[>')
-            return (
-                f'<ac:structured-macro ac:name="code">'
-                f'<ac:parameter ac:name="language">{confluence_lang}</ac:parameter>'
-                f'<ac:parameter ac:name="theme">Confluence</ac:parameter>'
-                f'<ac:parameter ac:name="linenumbers">false</ac:parameter>'
-                f'<ac:parameter ac:name="collapse">{collapse}</ac:parameter>'
-                f'<ac:plain-text-body><![CDATA[{code_content}]]></ac:plain-text-body>'
-                f'</ac:structured-macro>'
-            )
+            language = (match.group(1) or '').lower()
+            content = html.unescape(match.group(2))
+            count_text = BeautifulSoup(match.group(2), 'html.parser').get_text()
+            return self._code_macro(language, content, count_text)
 
         return pattern.sub(replace_code, html_content)
 
@@ -883,7 +887,9 @@ class MarkdownImporter:
         # 保护宏 / 代码区域：mathblock 宏的 <![CDATA[ 前缀含字面 ![，LaTeX ]( 会被图片正则误判
         # 为图片链接（历史 bug：CDATA 内 \right](0) 把 0 当图片路径）。只对非保护部分做转换。
         protected_parts = re.split(
-            r'(<ac:structured-macro\b[^>]*/>|<ac:structured-macro\b.*?</ac:structured-macro>|<code[^>]*>.*?</code>|<pre[^>]*>.*?</pre>)',
+            r'(<ac:structured-macro\b[^>]*/>|<ac:structured-macro\b[^>]*>'
+            r'(?:<!\[CDATA\[.*?\]\]>|(?!<!\[CDATA\[|</ac:structured-macro>).)*</ac:structured-macro>|'
+            r'<code[^>]*>.*?</code>|<pre[^>]*>.*?</pre>)',
             html_content, flags=re.DOTALL
         )
 
@@ -1129,13 +1135,10 @@ class MarkdownImporter:
 
     def _convert_md_to_storage(self, md_content):
         """Markdown → Confluence storage HTML（保护→转换→还原→宏转换→清理）"""
-        # 0. [toc] 闭环：只接受独占物理行，先保护避免 markdown2 当普通文本。
-        toc_placeholder = f'<!-- TOC_MARKER_{self._token} -->'
-        md_content = re.sub(r'(?im)^[ \t]*\[toc\][ \t]*$',
-                            toc_placeholder, md_content)
-
-        # 0. 保护代码区域
         protected_md, code_spans = self._protect_code_spans(md_content)
+        toc_placeholder = f'<!-- TOC_MARKER_{self._token} -->'
+        protected_md = re.sub(r'(?im)^[ \t]*\[toc\][ \t]*$',
+                              toc_placeholder, protected_md)
 
         # 1. 保护数学公式
         protected_md, math_blocks = self._protect_math_blocks(protected_md)
@@ -1144,11 +1147,6 @@ class MarkdownImporter:
         html_content = markdown2.markdown(
             protected_md,
             extras=["tables", "fenced-code-blocks", "cuddled-lists", "footnotes"])
-
-        # 2.5 恢复受保护的代码片段
-        if code_spans:
-            converted_code = self._convert_protected_code_to_html(code_spans)
-            html_content = self._restore_code_spans(html_content, code_spans, converted_code)
 
         # 3. 恢复数学公式
         html_content = self._restore_math_blocks(html_content, math_blocks)
@@ -1192,7 +1190,9 @@ class MarkdownImporter:
 
         # 5.6 子标题数达到阈值时，在正文最前插入 Confluence 目录宏（toc）
         html_content = self._maybe_add_toc(html_content)
-        return html_content
+        # Restore literal code after all global HTML, heading, math and TOC substitutions.
+        converted_code = self._convert_protected_code_to_html(code_spans)
+        return self._restore_code_spans(html_content, code_spans, converted_code)
 
     def _maybe_add_toc(self, html_content):
         """子标题（H2~H6）数量达到阈值时，在正文最前插入 Confluence 目录宏（toc）。
@@ -1211,6 +1211,48 @@ class MarkdownImporter:
             self.toc_target_macro, self.toc_macro_parameters)
         print(f"ℹ️ 检测到 {heading_count} 个子标题（阈值 {self.toc_min_headings}），已自动插入目录宏")
         return toc_macro + html_content
+
+    def _finish_page_body(self, html_content, md_path, page_id, title, version,
+                          *, deferred=False, ancestors=None):
+        """Resolve page-owned assets. A new page already holds the readable source fallback."""
+        has_diagrams = any(mermaid_blocks(html_content))
+        try:
+            previous = html_content
+            if deferred:
+                existing = fetch_page(self.session, self.base_url, page_id)
+                if existing['version'] != version and not self.force:
+                    raise ValueError('图表处理前页面版本已变化')
+                version = existing['version']
+                previous = existing['storage']
+            if has_diagrams and not self._validated_target_unchanged():
+                raise ValueError('图表处理前源文件已变化')
+            candidate = self._convert_md_links(html_content, md_path, page_id)
+            candidate, errors = publish_diagrams(candidate, self.session, self.base_url, page_id)
+            for message in errors:
+                print(f'❌ {title}：{message}')
+            if deferred and errors:
+                return version, False
+            if has_diagrams and not self._validated_target_unchanged():
+                raise ValueError('待发布图表的源文件已变化')
+            changed = candidate != previous
+            if deferred:
+                changed = ancestors is not None or existing['title'] != title or not same_storage(previous, candidate)
+            if changed:
+                extra = {'ancestors': ancestors} if ancestors is not None else {}
+                updated, number = self._update_page(page_id, title, candidate, version, **extra)
+                if not updated:
+                    return version, False
+                version = number
+            if has_diagrams and not errors:
+                saved = fetch_page(self.session, self.base_url, page_id,
+                                   expand='version,space,body.storage,body.view')
+                if (saved['version'] != version or not published_view_matches(
+                        candidate, saved['raw']['body']['view']['value'], page_id)):
+                    raise ValueError('发布版本或正文中的 Gliffy 图表未通过回读核对')
+            return version, not errors
+        except (requests.RequestException, ValueError, KeyError, OSError) as exc:
+            print(f'❌ {title} 附件或正文核验失败：{exc}')
+            return version, False
 
     def import_markdown(self, md_file_path, parent_id=None, page_name=None,
                         page_id=None):
@@ -1241,7 +1283,10 @@ class MarkdownImporter:
             return False
         if not self._validated_target_unchanged():
             return False
-        if lookup == LOOKUP_FOUND:
+        deferred = lookup == LOOKUP_FOUND and any(mermaid_blocks(html_content))
+        if deferred:
+            page_id, current_version = existing_id, existing_version
+        elif lookup == LOOKUP_FOUND:
             print(f"页面已存在 (ID: {existing_id}, v{existing_version})，执行更新...")
             page_id, current_version = self._update_page(
                 existing_id, title, html_content, existing_version)
@@ -1250,13 +1295,10 @@ class MarkdownImporter:
         if not page_id:
             return False
 
-        # 7. 处理图片链接（需 page_id 上传附件），在最新版本号上再 +1
-        final_content = self._convert_md_links(html_content, source_path, page_id)
-        if final_content != html_content:
-            updated_id, current_version = self._update_page(
-                page_id, title, final_content, current_version)
-            if not updated_id:
-                return False
+        current_version, body_ok = self._finish_page_body(
+            html_content, source_path, page_id, title, current_version, deferred=deferred)
+        if not body_ok:
+            return False
 
         self._remember_page(page_id, title, current_version, parent_id)
 
@@ -1572,7 +1614,10 @@ class MarkdownImporter:
                 return {'title': title, 'status': 'failed',
                         'page_id': None, 'children': []}
 
-        if existing_id:
+        deferred = bool(existing_id and not synthetic and any(mermaid_blocks(html_content)))
+        if deferred:
+            page_id, current_version = existing_id, existing_version
+        elif existing_id:
             if status == 'move':
                 page_id, current_version = self._update_page(
                     existing_id, title, html_content, existing_version,
@@ -1595,7 +1640,8 @@ class MarkdownImporter:
         # this page instead of creating a duplicate.
         plan['page_id'] = page_id
         plan['version'] = current_version
-        plan['status'] = 'update'
+        if not deferred:
+            plan['status'] = 'update'
         if checkpoint:
             checkpoint()
         self._title_id_map[title] = page_id
@@ -1604,17 +1650,19 @@ class MarkdownImporter:
             # 图片处理（与单文件流程一致），在最新版本号上再 +1
             self.failed_images = []
             self.data_images_skipped = 0
-            final_content = self._convert_md_links(
-                html_content, plan['md_path'], page_id)
-            if final_content != html_content:
-                updated_id, current_version = self._update_page(
-                    page_id, title, final_content, current_version)
-                if not updated_id:
-                    return {'title': title, 'status': 'failed',
-                            'page_id': page_id, 'children': []}
+            ancestors = None
+            if deferred and status == 'move':
+                ancestors = target_parent if target_parent is not None else []
+            current_version, body_ok = self._finish_page_body(
+                html_content, plan['md_path'], page_id, title, current_version,
+                deferred=deferred, ancestors=ancestors)
+            if current_version != plan['version']:
                 plan['version'] = current_version
+                plan['status'] = 'update'
                 if checkpoint:
                     checkpoint()
+            if not body_ok:
+                return {'title': title, 'status': 'failed', 'page_id': page_id, 'children': []}
             if self.failed_images:
                 print(f"❌ {title} 以下图片未能上传：{self.failed_images}")
                 self.failed_images = []

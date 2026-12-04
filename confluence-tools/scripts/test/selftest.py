@@ -20,6 +20,7 @@ import hashlib
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
@@ -707,6 +708,366 @@ class TestMdImport(unittest.TestCase):
         self.assertIn('<code', restored)
         # 无占位符残留
         self.assertNotIn(self.importer._token, restored)
+
+    def test_preflight_ignores_literal_examples_but_imports_real_images_and_math(self):
+        from xml.etree import ElementTree as ET
+        root = Path(self.tmp.name)
+        source = root / 'examples.md'
+        image = root / 'real.png'
+        Image.new('RGB', (1, 1)).save(image)
+        code = ('<br> <hr> $x$ $$y$$ ![示例](missing.png)\n'
+                '</ac:structured-macro> ![仍是代码](missing-too.png) $z$ ]]>\n'
+                '<ac:structured-macro ac:name="mathinline"><em>示例</em></ac:structured-macro>\n'
+                '<!-- CODE_INLINE_9_example -->\n')
+        ticks = chr(96) * 3
+        for index, fence in enumerate((ticks, ticks + chr(96), '~~~~')):
+            with self.subTest(fence=fence):
+                document = (fence + 'text\n' + code + (ticks + '\n' if len(fence) > 3 else '')
+                            + fence + '\n\n' + chr(96) + '![inline](missing-inline.png) $q$ <br>'
+                            + chr(96) + '\n\n![真实](real.png) 和 $y$。\n')
+                source.write_bytes(document.encode())
+                result = review_markdown(source, root / str(index))
+                self.assertEqual(result['status'], REVIEW_CLEAN, result['report']['issues'])
+                self.assertEqual(result['candidate_bytes'], source.read_bytes())
+                self.assertEqual(result['report']['attachments'], [str(image)])
+                self.assertEqual(result['report']['formula_counts']['inline'], 1)
+                storage = self.importer._convert_md_to_storage(result['candidate_text'])
+                self.assertEqual(validate_storage(result, storage, 'literal'), (True, []))
+                xml = ET.fromstring('<root xmlns:ac="urn:ac">' + storage + '</root>')
+                self.assertEqual(xml.findtext('.//{urn:ac}plain-text-body'),
+                                 code + (ticks + '\n' if len(fence) > 3 else ''))
+
+    def test_preflight_reports_real_missing_image_at_original_source_column(self):
+        root = Path(self.tmp.name)
+        source = root / 'source.md'
+        line = '正文 $ x $ 和 ' + chr(96) + '![例](literal.png)' + chr(96) + ' 后面 ![真](absent.png)'
+        source.write_bytes(('前言\n' + line + '\n').encode())
+        result = review_markdown(source, root / 'review')
+        missing = [i for i in result['report']['issues'] if i['rule_id'] == 'ATTACHMENT_NOT_FOUND']
+        self.assertEqual([(i['line'], i['column']) for i in missing], [(2, line.index('absent.png') + 1)])
+        self.assertEqual(result['status'], REVIEW_BLOCKED)
+
+    def test_preflight_storage_checks_distinguish_cdata_examples_from_real_markup(self):
+        root = Path(self.tmp.name)
+        source = root / 'storage.md'
+        source.write_text('正文 $x$。', encoding='utf-8')
+        code = ('<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA['
+                '<br> </ac:structured-macro> $fake$ <!-- CODE_INLINE_2_literal --> '
+                '<ac:structured-macro ac:name="mathblock"><em>literal</em></ac:structured-macro>'
+                ']]]]><![CDATA[>]]></ac:plain-text-body></ac:structured-macro>')
+        real = ('<ac:structured-macro ac:name="mathinline"><ac:parameter ac:name="body">'
+                'x</ac:parameter></ac:structured-macro>')
+        outside = '<!-- example <br> <ac:structured-macro ac:name="mathblock"> -->'
+        expand = ('<ac:structured-macro ac:name="expand"><ac:rich-text-body>{}'
+                  '</ac:rich-text-body></ac:structured-macro>')
+        for extra, failed_check in (('', None), ('<p>a<br>b</p>', 'confluence_void_elements'),
+                                    ('<p>$q$</p>', 'math_residuals'),
+                                    ('<!-- CODE_INLINE_4_real -->', 'placeholder_residuals'),
+                                    (real, 'math_macro_counts'),
+                                    (real.replace('>x<', '><em>x</em><'), 'markdown_emphasis_in_math')):
+            with self.subTest(failed_check=failed_check):
+                result = review_markdown(source, root / 'review')
+                passed, errors = validate_storage(result, code + outside + expand.format(real + extra), 'literal')
+                failed = {v['check'] for v in result['report']['storage_validation']['checks'] if not v['passed']}
+                if failed_check:
+                    self.assertFalse(passed)
+                    self.assertIn(failed_check, failed)
+                else:
+                    self.assertTrue(passed, errors)
+
+    def test_preflight_true_latex_and_literal_fences_share_import_boundaries(self):
+        root = Path(self.tmp.name)
+        source = root / 'fences.md'
+        for index, fence in enumerate(('~~~~', chr(96) * 4)):
+            with self.subTest(fence=fence):
+                text = (fence + 'latex\nx_{1}\n' + fence + '\n\n' + fence + 'text\n' +
+                        chr(96) * 3 + 'latex\n$x$ ![例](literal.png)\n' + chr(96) * 3 + '\n' +
+                        fence + '\n')
+                source.write_bytes(text.encode())
+                result = review_markdown(source, root / str(index))
+                self.assertEqual(result['status'], REVIEW_CLEAN, result['report']['issues'])
+                self.assertEqual(result['report']['formula_counts']['latex_fence'], 1)
+                self.assertEqual(result['report']['formula_counts']['inline'], 0)
+                storage = self.importer._convert_md_to_storage(text)
+                self.assertEqual(validate_storage(result, storage, 'literal'), (True, []))
+                source.write_bytes(text.replace('x_{1}', 'x_{1').encode())
+                blocked = review_markdown(source, root / str(index))
+                self.assertIn('LATEX_BRACE_UNCLOSED', {i['rule_id'] for i in blocked['report']['issues']})
+
+    def test_preflight_footnotes_keep_real_note_and_ignore_nested_fence_examples(self):
+        root = Path(self.tmp.name)
+        source = root / 'notes.md'
+        text = ('参见[^real]。\n\n~~~~text\n[^fake]: literal\n[^missing]\n~~~~\n\n'
+                '[^real]: 代码示例\n\n    ~~~~text\n    <br> $x$ ![例](absent.png) [^literal]\n    ~~~~\n')
+        source.write_bytes(text.encode())
+        result = review_markdown(source, root / 'review')
+        self.assertEqual(result['status'], REVIEW_CLEAN, result['report']['issues'])
+        self.assertEqual([d['id'] for d in result['report']['footnotes']['definitions']], ['fn-real'])
+        self.assertEqual(validate_storage(result, self.importer._convert_md_to_storage(text), 'literal'), (True, []))
+
+    def test_preflight_does_not_hide_prose_after_an_escaped_backtick(self):
+        root = Path(self.tmp.name)
+        source = root / 'escape.md'
+        tick = chr(96)
+        line = ('示例 ' + '\\' + tick + '普通正文 ![真](outside.png)，然后 ' + tick
+                + '![例](inside.png)' + tick + '。')
+        source.write_bytes((line + '\n').encode())
+        result = review_markdown(source, root / 'review')
+        missing = [issue for issue in result['report']['issues'] if issue['rule_id'] == 'ATTACHMENT_NOT_FOUND']
+        self.assertEqual([(i['line'], i['column']) for i in missing], [(1, line.index('outside.png') + 1)])
+
+    def test_preflight_footnote_math_separated_by_digits_is_not_a_literal_code_token(self):
+        root = Path(self.tmp.name)
+        source = root / 'math-note.md'
+        text = '正文[^n]。\n\n[^n]: $x$2$y$ 和 ' + chr(96) + 'value' + chr(96) + '\n'
+        source.write_bytes(text.encode())
+        result = review_markdown(source, root / 'review')
+        self.assertEqual(result['status'], REVIEW_CLEAN, result['report']['issues'])
+        self.assertEqual(result['report']['footnotes']['definitions'], [{'id': 'fn-n', 'text': '2和value'}])
+        self.assertEqual(validate_storage(result, self.importer._convert_md_to_storage(text), 'literal'), (True, []))
+
+    def test_preflight_detects_an_unclosed_real_latex_fence_after_a_literal_example(self):
+        root = Path(self.tmp.name)
+        source = root / 'unclosed.md'
+        ticks = chr(96) * 3
+        text = '~~~~text\n' + ticks + 'latex\n示例\n~~~~\n\n' + ticks + 'latex\nx_1\n'
+        source.write_bytes(text.encode())
+        result = review_markdown(source, root / 'review')
+        issues = [(i['rule_id'], i['line']) for i in result['report']['issues']]
+        self.assertIn(('LATEX_FENCE_UNCLOSED', 6), issues)
+        self.assertEqual(result['status'], REVIEW_BLOCKED)
+
+    def test_fenced_code_roundtrips_source_language_and_literals(self):
+        from xml.etree import ElementTree as ET
+        body = ("  C:\\tools\\px4\\\n\tprintf '%s' \"$HOME\"\n\n"
+                "<br> <hr> <pre><code> </ac:structured-macro> &lt; ]]> ==x==\n"
+                "[toc]\n")
+        for language in ('bash', 'cpp'):
+            source = chr(96) * 3 + language + '\n' + body + chr(96) * 3
+            storage = self.importer._convert_md_to_storage(source)
+            root = ET.fromstring('<root xmlns:ac="urn:ac">' + storage + '</root>')
+            macro = root.find('.//{urn:ac}structured-macro')
+            self.assertEqual(macro.findtext("{urn:ac}parameter[@{urn:ac}name='language']"), language)
+            self.assertEqual(macro.findtext('{urn:ac}plain-text-body'), body)
+            self.assertEqual(len(root.findall('.//{urn:ac}structured-macro')), 1)
+
+    def test_mermaid_is_readable_until_an_attachment_is_verified(self):
+        from xml.etree import ElementTree as ET
+        source = 'flowchart TD\n    A["原文"] --> B\n'
+        ticks = chr(96) * 3
+        storage = self.importer._convert_md_to_storage(ticks + 'mermaid\n' + source + ticks)
+        root = ET.fromstring('<root xmlns:ac="urn:ac">' + storage + '</root>')
+        macro = root.find('.//{urn:ac}structured-macro')
+        self.assertEqual(macro.findtext("{urn:ac}parameter[@{urn:ac}name='title']"), 'Mermaid')
+        self.assertEqual(macro.findtext('{urn:ac}plain-text-body'), source)
+
+    def test_mermaid_reuse_preserves_literals_and_gives_each_macro_its_own_id(self):
+        from gliffy_diagrams import Diagram, publish_diagrams
+        from xml.etree import ElementTree as ET
+        ticks = chr(96) * 3
+        graph = 'flowchart TD\n A-->B\n'
+        fence = ticks + 'mermaid\n' + graph + ticks
+        storage = self.importer._convert_md_to_storage(fence + '\n\n' + fence)
+        literal = '<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA['
+        literal += storage.replace(']]>', ']]]]><![CDATA[>') + ']]></ac:plain-text-body></ac:structured-macro>'
+        with patch('gliffy_diagrams.GliffyPage', autospec=True) as page:
+            page.return_value.resolve.return_value = Diagram('图一', 2, 400)
+            result, errors = publish_diagrams(literal + storage, self.importer.session, 'http://test', '42')
+            page.return_value.resolve.assert_called_once_with(graph)
+            page.return_value.verify.assert_called_once()
+        self.assertEqual(errors, [])
+        self.assertTrue(result.startswith(literal))
+        tree = ET.fromstring('<root xmlns:ac="urn:ac">' + result + '</root>')
+        diagrams = tree.findall(".//{urn:ac}structured-macro[@{urn:ac}name='gliffy']")
+        self.assertEqual(len({m.get('{urn:ac}macro-id') for m in diagrams}), 2)
+        self.assertTrue(all(m.findtext("{urn:ac}parameter[@{urn:ac}name='pagePin']") == '2' for m in diagrams))
+
+    def test_gliffy_native_save_and_lost_response_are_reused_by_source(self):
+        import io
+        import json
+        from gliffy_diagrams import publish_diagrams
+        from contextlib import redirect_stdout
+        from urllib.parse import urlsplit
+        graph = 'flowchart TD\n A-->B\n'
+        ticks = chr(96) * 3
+        storage = self.importer._convert_md_to_storage(ticks + 'mermaid\n' + graph + ticks)
+        name = 'Mermaid-' + hashlib.sha256(graph.encode()).hexdigest()[:24]
+        picture = io.BytesIO()
+        Image.new('RGB', (20, 12)).save(picture, format='PNG')
+        figure = dict(svg='<svg xmlns="http://www.w3.org/2000/svg"/>', type='flowchart-v2',
+                      width=10, height=6, png=picture.getvalue())
+        for lost_response in (False, True):
+            saved = []
+            def service(method, url, **kwargs):
+                path = urlsplit(url).path
+                response = requests.Response()
+                response.status_code = 200
+                response.url = url
+                data = None
+                if path.endswith('/child/attachment'):
+                    entries = [{'id': '7', 'title': name, 'version': {'number': 1},
+                                'metadata': {'mediaType': 'application/gliffy+json'}},
+                               {'id': '8', 'title': name + '.png', 'version': {'number': 1},
+                                'metadata': {'mediaType': 'image/png'}}] if saved else []
+                    data = {'results': entries, '_links': {}}
+                elif path.endswith('/com.gliffy.template.blank'):
+                    data = {'gon': {'contentType': 'application/gliffy+json',
+                                    'stage': {'objects': []}, 'metadata': {}}}
+                elif path.endswith('/viewpage.action'):
+                    response._content = b'<meta name="ajs-atl-token" content="test-token">'
+                elif path.endswith('/1.0/diagrams'):
+                    self.assertEqual(method, 'POST')
+                    self.assertEqual(kwargs['data'], {'ceoid': '42', 'title': name})
+                    self.assertEqual(kwargs['files']['image'][1], figure['png'])
+                    saved.append(json.loads(kwargs['files']['gon'][1]))
+                    response.status_code = 500 if lost_response else 200
+                    data = {'name': name}
+                elif path.endswith('/diagrams/7'):
+                    data = {'name': name, 'pageId': '42', 'version': 1, 'gon': saved[0]}
+                elif path.endswith('/convert/view'):
+                    data = {'value': '<span class="gliffy-container" data-ceoid="42" data-filename="' + name +
+                            '" data-full="/viewer" data-edit="/editor"><img class="gliffy-image" src="/img"></span>'}
+                elif path == '/img':
+                    response._content = picture.getvalue()
+                elif path == '/viewer':
+                    response._content = b'<title>Gliffy Diagram for Confluence</title>'
+                elif path == '/editor':
+                    response.status_code = 500
+                    response._content = b'error'
+                else:
+                    self.fail('Unexpected request: ' + path)
+                if data is not None:
+                    response._content = json.dumps(data).encode('utf-8')
+                return response
+            with self.subTest(lost_response=lost_response), \
+                    patch.object(self.importer.session, 'request', side_effect=service), \
+                    patch('gliffy_diagrams.render_mermaid', return_value=figure) as render, \
+                    redirect_stdout(io.StringIO()) as stdout:
+                first, errors = publish_diagrams(storage, self.importer.session, 'http://test', '42')
+                self.assertEqual(errors, [])
+                again, errors = publish_diagrams(storage, self.importer.session, 'http://test', '42')
+                self.assertEqual((again, errors), (first, []))
+                render.assert_called_once_with(graph)
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(saved[0]['embeddedResources']['resources'][0]['source'], graph)
+                self.assertIn('编辑入口未验证', stdout.getvalue())
+                self.assertIn('HTTP 500', stdout.getvalue())
+
+    def test_gliffy_preview_error_preserves_failed_fence_and_returns_failure(self):
+        from gliffy_diagrams import Diagram, DiagramError, publish_diagrams
+        ticks = chr(96) * 3
+        source = ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks
+        storage = self.importer._convert_md_to_storage(source)
+        with patch('gliffy_diagrams.GliffyPage', autospec=True) as page:
+            page.return_value.resolve.return_value = Diagram('n', 1, 12)
+            page.return_value.verify.side_effect = DiagramError('preview missing')
+            body, errors = publish_diagrams(storage, self.importer.session, 'http://test', '42')
+        self.assertEqual(body, storage)
+        self.assertIn('preview missing', errors[0])
+        path = Path(self.tmp.name) / 'source.md'
+        path.write_text(source, encoding='utf-8')
+        with patch.object(self.importer, '_find_page_by_title', return_value=('NOT_FOUND', None, None)), \
+                patch.object(self.importer, '_create_page', return_value=('42', 1)) as create, \
+                patch('md_import.publish_diagrams', return_value=(storage, errors)), \
+                patch.object(self.importer, '_update_page') as update:
+            self.assertFalse(self.importer.import_markdown(path))
+            self.assertIn('flowchart TD', create.call_args.args[1])
+            update.assert_not_called()
+
+    def test_gliffy_tree_resume_reuses_page_and_skips_identical_body(self):
+        from gliffy_diagrams import Diagram
+        ticks = chr(96) * 3
+        source = ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks
+        path = Path(self.tmp.name) / 'tree.md'
+        path.write_text(source, encoding='utf-8')
+        storage = self.importer._convert_md_to_storage(source)
+        self.importer._prepared_storage[str(path.resolve())] = storage
+        plan = {'title': 'tree', 'status': 'new', 'md_path': str(path),
+                'parent_title': None, 'page_id': None, 'version': None, 'children': []}
+        macro = Diagram('既有图', 1, 15).macro('42', 0)
+        html_view = '<span class="gliffy-container" data-ceoid="42" data-filename="既有图"><img class="gliffy-image" src="/img"></span>'
+        current = {'title': 'tree', 'version': 1, 'storage': storage,
+                   'raw': {'body': {'view': {'value': html_view}}}}
+        def update(_pid, _title, body, version):
+            current.update(storage=body, version=version + 1)
+            return '42', version + 1
+        with patch.object(self.importer, '_create_page', return_value=('42', 1)) as create, \
+                patch('md_import.fetch_page', side_effect=lambda *args, **kwargs: current.copy()), \
+                patch('md_import.publish_diagrams', side_effect=[(storage, ['失败']), (macro, []), (macro, [])]), \
+                patch.object(self.importer, '_update_page', side_effect=update) as write:
+            self.assertEqual(self.importer._execute_plan(plan)['status'], 'failed')
+            self.assertEqual((plan['page_id'], plan['version']), ('42', 1))
+            self.assertFalse(plan.get('completed'))
+            self.assertEqual(self.importer._execute_plan(plan)['status'], 'update')
+            self.assertTrue(plan['completed'])
+            self.assertEqual(plan['version'], 2)
+            plan['completed'] = False
+            self.assertEqual(self.importer._execute_plan(plan)['status'], 'update')
+            self.assertEqual(plan['version'], 2)
+            create.assert_called_once()
+            write.assert_called_once()
+
+    def test_gliffy_rejects_conflicting_name_and_foreign_origin(self):
+        from gliffy_diagrams import DiagramError, GliffyPage
+        page = GliffyPage(self.importer.session, 'https://test/wiki', '42')
+        source = 'flowchart TD\n A-->B\n'
+        page.titles = {'Mermaid-' + hashlib.sha256(source.encode()).hexdigest()[:24] + '.png'}
+        with patch.object(page, '_request') as request:
+            with self.assertRaisesRegex(DiagramError, '同名'):
+                page.resolve(source)
+            with self.assertRaisesRegex(DiagramError, '另一个站点'):
+                page._url('//other.example/image')
+            request.assert_not_called()
+
+    def test_gliffy_foreign_preview_missing_registration_or_wrong_owner_is_rejected(self):
+        from gliffy_diagrams import Diagram, DiagramError, GliffyPage, published_view_matches
+        page = GliffyPage(self.importer.session, 'https://test/wiki', '42')
+        diagram = Diagram('my diagram', 1, 10)
+        macro = diagram.macro('42', 0)
+        for preview in ('<p>Unknown macro</p>', '<span class="gliffy-container" data-ceoid="91" '
+                        'data-filename="my diagram"><img class="gliffy-image" src="/img"></span>'):
+            with self.subTest(preview=preview), patch.object(page, '_request') as request:
+                request.return_value.json.return_value = {'value': preview}
+                with self.assertRaisesRegex(DiagramError, '未渲染'):
+                    page.verify(diagram, macro)
+                self.assertFalse(published_view_matches(macro, preview, '42'))
+
+    def test_gliffy_does_not_publish_over_a_concurrent_page_edit(self):
+        ticks = chr(96) * 3
+        path = Path(self.tmp.name) / 'source.md'
+        path.write_text(ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks, encoding='utf-8')
+        with patch.object(self.importer, '_find_page_by_title', return_value=('FOUND', '42', 2)), \
+                patch('md_import.fetch_page', return_value={'title': 'source', 'version': 3, 'storage': '<p>用户修改</p>'}), \
+                patch('md_import.publish_diagrams') as diagrams, patch.object(self.importer, '_update_page') as update:
+            self.assertFalse(self.importer.import_markdown(path))
+            update.assert_not_called()
+            diagrams.assert_not_called()
+
+    def test_gliffy_semantic_comparison_keeps_code_whitespace(self):
+        from gliffy_diagrams import same_storage
+        before = ('<ac:structured-macro ac:name="code"><ac:parameter ac:name="theme">Confluence</ac:parameter>'
+                  '<ac:parameter ac:name="language">cpp</ac:parameter>'
+                  '<ac:plain-text-body><![CDATA[    x\\y]]></ac:plain-text-body></ac:structured-macro>')
+        after = ('<ac:structured-macro ac:name="code" ac:schema-version="1" ac:macro-id="server-added">'
+                 '<ac:parameter ac:name="language">cpp</ac:parameter>'
+                 '<ac:parameter ac:name="theme">Confluence</ac:parameter>'
+                 '<ac:plain-text-body><![CDATA[    x\\y]]></ac:plain-text-body></ac:structured-macro>')
+        self.assertTrue(same_storage(before, after))
+        self.assertFalse(same_storage(before, after.replace('    x', '   x')))
+
+    def test_raw_html_and_literal_nested_fences_do_not_publish_diagrams(self):
+        from gliffy_diagrams import mermaid_blocks
+        from xml.etree import ElementTree as ET
+        ticks = chr(96) * 3
+        source = '~~~~DemoLang\n' + ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks + '\n~~~~'
+        storage = self.importer._convert_md_to_storage(source)
+        macro = ET.fromstring('<root xmlns:ac="urn:ac">' + storage + '</root>').find('.//{urn:ac}structured-macro')
+        self.assertEqual(macro.findtext("{urn:ac}parameter[@{urn:ac}name='title']"), 'DemoLang')
+        self.assertEqual(macro.findtext('{urn:ac}plain-text-body'), source.split('\n', 1)[1][:-4])
+        self.assertEqual(list(mermaid_blocks(storage)), [])
+        html = '<pre><code class="language-mermaid">flowchart TD\n A-->B\n</code></pre>'
+        self.assertEqual(list(mermaid_blocks(self.importer._convert_code_blocks(html))), [])
+
 
     def test_math_protect_restore_roundtrip(self):
         md = '$$\nE=mc^2\n$$\n\ninline $x$ and block:\n```latex\ny=2\n```'
@@ -2610,9 +2971,11 @@ class TestMathCompatibilityIntegration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        patches = ExitStack()
+        self.addCleanup(patches.close)
         for module in ('md_import', 'math_upgrade'):
-            self.enterContext(patch(module + '.load_config', return_value=MOCK_CFG))
-            self.enterContext(patch(module + '.SKILL_ROOT', self.tmp.name))
+            patches.enter_context(patch(module + '.load_config', return_value=MOCK_CFG))
+            patches.enter_context(patch(module + '.SKILL_ROOT', self.tmp.name))
         self.importer = MarkdownImporter()
         self.updater = ConfluenceMathUpdater()
         self.addCleanup(self.importer.close)

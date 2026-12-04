@@ -2,12 +2,14 @@
 
 import datetime
 import hashlib
+import html
 import json
 import os
 import re
 import secrets
 import shutil
 from collections import Counter
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -19,10 +21,15 @@ from common import (check_xhtml_balance, compile_inline_math_pattern,
 from math_compat import PROFILE, assess_formula, normalize_math_storage
 
 
-CODE_RE = re.compile(
-    r'```(?!latex\b).*?```|``[^\n]+?``|`[^`\n]+`',
-    re.DOTALL | re.IGNORECASE)
-LATEX_FENCE_RE = re.compile(r'```latex\b(.*?)```', re.DOTALL | re.IGNORECASE)
+# Use the same complete fence and exact-length inline delimiter in review and import.
+_FENCE = (r'^(?P<indent>[ \t]*)(?P<fence>(?P<char>`|~)(?P=char){2,})(?!(?P=char))'
+          r'(?P<info>%s)\r?\n(?P<body>.*?)^[ \t]*(?P=fence)(?P=char)*[ \t]*(?=\r?$)')
+FENCED_CODE = re.compile(_FENCE % r'[^`\r\n]*', re.M | re.S)
+LATEX_FENCE_RE = re.compile(_FENCE % r'[ \t]*latex[ \t]*', re.M | re.S | re.I)
+_LATEX_OPEN = re.compile(r'^[ \t]*(?:`{3,}|~{3,})[ \t]*latex[ \t]*\r?$', re.M | re.I)
+_CODE_SPAN = re.compile(FENCED_CODE.pattern +
+                        r'|(?<!`)(?P<ticks>`+)(?!`)(?P<literal>[^\r\n]*?)(?<!`)(?P=ticks)(?!`)',
+                        re.M | re.S)
 BLOCK_MATH_RE = re.compile(r'\$\$(.*?)\$\$', re.DOTALL)
 INLINE_MATH_RE = compile_inline_math_pattern(allow_raw_angle_brackets=True)
 ASYMMETRIC_INLINE_MATH_RE = re.compile(
@@ -35,6 +42,25 @@ IMAGE_RE = re.compile(r'!\[[^\]]*\]\(([^)\n]+)\)')
 REVIEW_CLEAN = 'CLEAN'
 REVIEW_FIXABLE = 'FIXABLE'
 REVIEW_BLOCKED = 'BLOCKED'
+
+
+def markdown_code_spans(source):
+    """Yield nonoverlapping Markdown code spans in source order, with original offsets."""
+    offset = 0
+    while match := _CODE_SPAN.search(source, offset):
+        if match['fence']:
+            kind = 'latex' if match['info'].strip().lower() == 'latex' else 'fenced'
+        else:
+            # An escaped opener is literal text. Retry after its run so a later opener still counts.
+            start = match.start()
+            while start and source[start - 1] == '\\':
+                start -= 1
+            if (match.start() - start) % 2:
+                offset = match.end('ticks')
+                continue
+            kind = 'inline'
+        yield kind, match
+        offset = match.end()
 
 
 def _sha256_bytes(data):
@@ -218,24 +244,23 @@ def _process_text_segment(source, segment, base_offset, counts, fixes, issues,
                     'message': '仅在具有强数学特征时修复单边空格公式',
                 })
         else:
-            content = match.group(1)
-            content_offset = base_offset + match.start(1)
+            group = 'body' if kind == 'latex' else 1
+            content = match.group(group)
+            content_offset = base_offset + match.start(group)
             repaired = _sanitize_formula(content, fixes)
             if kind == 'block':
                 canonical = '$$' + repaired + '$$'
                 counts['block'] += 1
             else:
-                canonical = match.group(0).replace(content, repaired, 1)
+                start, end = match.span(group)
+                canonical = segment[match.start():start] + repaired + segment[end:match.end()]
                 counts['latex_fence'] += 1
         _validate_formula(source, content, content_offset, kind, issues)
         heading_literal = (heading_math_mode == 'literal'
                            and kind in ('inline', 'inline_asymmetric')
                            and _is_markdown_heading(source, base_offset + match.start()))
         if not heading_literal:
-            original_content = (match.group(group)
-                                if kind in ('inline', 'inline_asymmetric')
-                                else match.group(1))
-            assessed = assess_formula(original_content)
+            assessed = assess_formula(match.group(group))
             for key in ('changes', 'issues'):
                 for item in assessed[key]:
                     located = dict(item)
@@ -256,7 +281,9 @@ def _candidate_and_residue(source, counts, fixes, issues, compatibility,
     candidate = []
     residue = []
     cursor = 0
-    for code in CODE_RE.finditer(source):
+    for kind, code in markdown_code_spans(source):
+        if kind == 'latex':
+            continue
         processed, remaining = _process_text_segment(
             source, source[cursor:code.start()], cursor, counts, fixes, issues,
             compatibility, heading_math_mode)
@@ -274,9 +301,12 @@ def _candidate_and_residue(source, counts, fixes, issues, compatibility,
     return ''.join(candidate), ''.join(residue)
 
 
-def _check_residual_dollars(source, residue, issues):
-    cleaned = re.sub(r'\\\$', '', residue)
-    cleaned = re.sub(r'\$(?:[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?)', '', cleaned)
+def _check_unmatched_delimiters(source, residue, issues):
+    for opener in _LATEX_OPEN.finditer(residue):
+        issues.append(_issue('LATEX_FENCE_UNCLOSED', 'error', source, opener.start(),
+                             'LaTeX 围栏缺少匹配的结束行'))
+    cleaned = re.sub(r'\\\$|\$(?:[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?)',
+                     lambda m: ' ' * len(m[0]), residue)
     block = cleaned.find('$$')
     if block >= 0:
         issues.append(_issue(
@@ -290,11 +320,12 @@ def _check_residual_dollars(source, residue, issues):
             '发现无法安全识别的行内公式定界符'))
 
 
-def _check_attachments(source_path, candidate, issues):
+def _check_attachments(source_path, source, prose, issues):
     base = Path(source_path).resolve().parent
     attachments = []
-    for match in IMAGE_RE.finditer(candidate):
-        raw = match.group(1).strip()
+    for match in IMAGE_RE.finditer(prose):
+        # Prose has the same offsets as source, even when a nearby formula needs repair.
+        raw = source[match.start(1):match.end(1)].strip()
         if raw.startswith('<') and raw.endswith('>'):
             raw = raw[1:-1]
         raw = re.sub(r'\{[^{}]*\}\s*$', '', raw).strip()
@@ -303,7 +334,7 @@ def _check_attachments(source_path, candidate, issues):
         path = (base / unquote(raw)).resolve()
         if not path.is_file():
             issues.append(_issue(
-                'ATTACHMENT_NOT_FOUND', 'error', candidate, match.start(1),
+                'ATTACHMENT_NOT_FOUND', 'error', source, match.start(1),
                 f'本地附件不存在: {raw}'))
         else:
             attachments.append(str(path))
@@ -362,31 +393,45 @@ def _footnote_snapshot(storage, math_marker=''):
     return {'definitions': bodies, 'references': dict(references)}
 
 
-def _review_footnotes(source, issues):
-    if '[^' not in source:
+def _review_footnotes(source, prose, issues):
+    if '[^' not in prose:
         return {'definitions': [], 'references': {}}
-    # 数学内容不参与脚注语法或普通正文比较，代码由 Markdown 库自身保护。
     marker = '\ue000'
     while marker in source:
         marker = chr(ord(marker) + 1)
-    masked = list(source)
+    code_marker = chr(ord(marker) + 1)
+    while code_marker in source:
+        code_marker = chr(ord(code_marker) + 1)
+    parts, literal = [], []
+
+    def append_prose(segment):
+        cursor = 0
+        for _, formula in _formula_matches(segment):
+            parts.extend((segment[cursor:formula.start()], marker + '\n' * formula.group().count('\n')))
+            cursor = formula.end()
+        parts.append(segment[cursor:])
+
     cursor = 0
-    for code in list(CODE_RE.finditer(source)) + [None]:
-        end = code.start() if code else len(source)
-        for _kind, match in _formula_matches(source[cursor:end]):
-            start, stop = cursor + match.start(), cursor + match.end()
-            masked[start:stop] = [marker] + [
-                '\n' if char == '\n' else ' ' for char in source[start + 1:stop]]
-        cursor = code.end() if code else end
-    masked = ''.join(masked)
+    for kind, code in markdown_code_spans(source):
+        if kind == 'latex':
+            continue
+        append_prose(source[cursor:code.start()])
+        # Give markdown2 a harmless code span. Restore its visible text after footnote parsing.
+        token = f'{code_marker}{len(literal)}{code_marker}'
+        parts.append((code['indent'] or '') + '`' + token + '`')
+        literal.append(code['body'] if kind == 'fenced' else code['literal'])
+        cursor = code.end()
+    append_prose(source[cursor:])
     parser = _FootnoteMarkdown()
-    rendered = parser.convert(masked)
+    rendered = parser.convert(''.join(parts))
+    rendered = re.sub(re.escape(code_marker) + r'(\d+)' + re.escape(code_marker),
+                      lambda m: html.escape(literal[int(m[1])], quote=False), rendered)
     snapshot = _footnote_snapshot(rendered, marker)
     emitted = {item['id'] for item in snapshot['definitions']}
     seen = set()
     for label in parser.definition_labels:
         identity = re.sub(r'\W', '-', label)
-        definition = re.search(r'(?m)^ {0,3}\[\^' + re.escape(label) + r'\]:', source)
+        definition = re.search(r'(?m)^ {0,3}\[\^' + re.escape(label) + r'\]:', prose)
         offset = definition.start() if definition else 0
         if identity in seen:
             issues.append(_issue('FOOTNOTE_DEFINITION_DUPLICATE', 'error', source,
@@ -404,7 +449,7 @@ def _review_footnotes(source, issues):
                 issues.append(_issue('FOOTNOTE_DEFINITION_EMPTY', 'error', source,
                                      offset, f'脚注定义为空或正文缺少缩进: {label}'))
     for label in parser.unresolved_references:
-        offset = max(0, source.find('[^' + label + ']'))
+        offset = max(0, prose.find('[^' + label + ']'))
         issues.append(_issue('FOOTNOTE_DEFINITION_MISSING', 'error', source,
                              offset, f'脚注引用未能解析到定义: {label}'))
     return snapshot
@@ -433,9 +478,9 @@ def review_markdown(source_path, artifact_dir, heading_math_mode='literal'):
                      'renderer_validation': 'not_run'}
     candidate, residue = _candidate_and_residue(
         source, counts, fixes, issues, compatibility, heading_math_mode)
-    _check_residual_dollars(source, residue, issues)
-    attachments = _check_attachments(source_path, candidate, issues)
-    footnotes = _review_footnotes(source, issues)
+    _check_unmatched_delimiters(source, residue, issues)
+    attachments = _check_attachments(source_path, source, residue, issues)
+    footnotes = _review_footnotes(source, residue, issues)
 
     artifact_dir = Path(artifact_dir)
     review_path = artifact_dir / 'review.json'
@@ -481,6 +526,75 @@ def review_markdown(source_path, artifact_dir, heading_math_mode='literal'):
     }
 
 
+class _StorageSyntax(HTMLParser):
+    """Inspect real storage tags and visible prose; CDATA and example markup are literal."""
+
+    _void = frozenset('area base br col embed hr img input link meta param source track wbr'.split())
+    _blocks = frozenset('p div h1 h2 h3 h4 h5 h6 li td th tr br hr'.split())
+
+    def __init__(self, heading_math_mode):
+        super().__init__(convert_charrefs=False)
+        self.heading_literal = heading_math_mode == 'literal'
+        self.frames = [('', False, False, False)]  # tag, inside code, inside math, suppress prose
+        self.counts = Counter()
+        self.bare_void = self.placeholder = self.residual = self.math_emphasis = False
+        self.text = []
+
+    def _check_text(self):
+        if self.text:
+            prose = ''.join(self.text)
+            self.residual |= any(pattern.search(prose) is not None
+                                 for pattern in (BLOCK_MATH_RE, INLINE_MATH_RE, LATEX_FENCE_RE))
+            self.text.clear()
+
+    def _open(self, tag, attrs, closed):
+        _, code, math, suppressed = self.frames[-1]
+        macro = dict(attrs).get('ac:name') if tag == 'ac:structured-macro' else None
+        code = code or tag in ('code', 'pre') or macro in ('code', 'noformat')
+        if not code:
+            if macro in ('mathinline', 'mathblock'):
+                self.counts[macro] += 1
+                math = True
+            self.bare_void |= tag in ('br', 'hr') and not closed
+            self.math_emphasis |= math and tag == 'em'
+        silent = (suppressed or code or math or tag in ('ac:parameter', 'ac:plain-text-body')
+                  or self.heading_literal and tag in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'))
+        if silent != suppressed or tag in self._blocks:
+            self._check_text()
+        if not closed and tag not in self._void:
+            self.frames.append((tag, code, math, silent))
+
+    def handle_starttag(self, tag, attrs):
+        self._open(tag, attrs, False)
+
+    def handle_startendtag(self, tag, attrs):
+        self._open(tag, attrs, True)
+
+    def handle_endtag(self, tag):
+        if self.frames[-1][0] == tag:
+            _, _, _, silent = self.frames.pop()
+            if silent != self.frames[-1][3] or tag in self._blocks:
+                self._check_text()
+
+    def handle_data(self, data):
+        if not self.frames[-1][3]:
+            self.text.append(data)
+
+    def handle_entityref(self, name):
+        self.handle_data('&' + name + ';')
+
+    def handle_charref(self, name):
+        self.handle_data('&#' + name + ';')
+
+    def handle_comment(self, data):
+        if not self.frames[-1][1] and re.match(r'\s*(?:MATH|LATEX|CODE|TOC)_[A-Z_]*\d+_', data):
+            self.placeholder = True
+
+    def close(self):
+        super().close()
+        self._check_text()
+
+
 def validate_storage(result, storage_html, heading_math_mode):
     checks = []
     errors = []
@@ -499,25 +613,24 @@ def validate_storage(result, storage_html, heading_math_mode):
     if not compatible:
         errors.append('数学宏仍需兼容转换或人工复核；此检查不等同于渲染器验证')
     balanced, description = check_xhtml_balance(storage_html)
+    syntax = _StorageSyntax(heading_math_mode)
+    try:
+        syntax.feed(storage_html)
+        syntax.close()
+    except (ValueError, AssertionError) as exc:
+        balanced, description = False, f'无法解析 storage 标记：{exc}'
     checks.append({'check': 'xhtml_balance', 'passed': balanced,
                    'detail': description})
     if not balanced:
         errors.append(description)
 
-    bare_void = bool(re.search(
-        r'<(?:br|hr)(?:\s[^<>]*?)?\s*(?<!/)>', storage_html,
-        flags=re.IGNORECASE))
     checks.append({'check': 'confluence_void_elements',
-                   'passed': not bare_void})
-    if bare_void:
+                   'passed': not syntax.bare_void})
+    if syntax.bare_void:
         errors.append('Confluence storage 含未自闭合的 br/hr 标签')
 
-    inline_macros = len(re.findall(
-        r'<ac:structured-macro\b[^>]*ac:name=["\']mathinline["\']',
-        storage_html))
-    block_macros = len(re.findall(
-        r'<ac:structured-macro\b[^>]*ac:name=["\']mathblock["\']',
-        storage_html))
+    inline_macros = syntax.counts['mathinline']
+    block_macros = syntax.counts['mathblock']
     counts = result['report']['formula_counts']
     expected_inline = counts['inline']
     if heading_math_mode == 'literal':
@@ -535,39 +648,16 @@ def validate_storage(result, storage_html, heading_math_mode):
     if not macro_ok:
         errors.append('公式数量与生成的 Confluence 数学宏数量不一致')
 
-    protected = re.sub(
-        r'<ac:structured-macro\b[^>]*/>|'
-        r'<ac:structured-macro\b.*?</ac:structured-macro>|'
-        r'<code[^>]*>.*?</code>|<pre[^>]*>.*?</pre>',
-        '', storage_html, flags=re.DOTALL)
-    if heading_math_mode == 'literal':
-        protected = re.sub(r'<h[1-6]\b[^>]*>.*?</h[1-6]>', '', protected,
-                           flags=re.DOTALL)
-    residual = bool(BLOCK_MATH_RE.search(protected)
-                    or INLINE_MATH_RE.search(protected)
-                    or LATEX_FENCE_RE.search(protected))
-    checks.append({'check': 'math_residuals', 'passed': not residual})
-    if residual:
+    checks.append({'check': 'math_residuals', 'passed': not syntax.residual})
+    if syntax.residual:
         errors.append('转换后的正文仍有公式定界符残留')
 
-    placeholder = bool(re.search(
-        r'<!--\s*(?:MATH|LATEX|CODE|TOC)_[A-Z_]*\d+_', storage_html))
-    checks.append({'check': 'placeholder_residuals',
-                   'passed': not placeholder})
-    if placeholder:
+    checks.append({'check': 'placeholder_residuals', 'passed': not syntax.placeholder})
+    if syntax.placeholder:
         errors.append('转换后的 storage 仍有内部占位符残留')
 
-    math_macros = re.findall(
-        r'<ac:structured-macro\b'
-        r'(?=[^>]*ac:name=["\']math(?:inline|block)["\'])'
-        r'[^>]*>.*?</ac:structured-macro>',
-        storage_html, flags=re.DOTALL | re.IGNORECASE)
-    macro_with_emphasis = any(
-        re.search(r'<em\b', macro, flags=re.IGNORECASE)
-        for macro in math_macros)
-    checks.append({'check': 'markdown_emphasis_in_math',
-                   'passed': not macro_with_emphasis})
-    if macro_with_emphasis:
+    checks.append({'check': 'markdown_emphasis_in_math', 'passed': not syntax.math_emphasis})
+    if syntax.math_emphasis:
         errors.append('数学宏内部仍含 Markdown emphasis 标签')
 
     result['report']['storage_validation'] = {
