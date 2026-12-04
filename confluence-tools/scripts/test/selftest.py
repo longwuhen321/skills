@@ -676,6 +676,41 @@ class TestMdImport(unittest.TestCase):
             self.assertFalse(passed, errors)
         self.assertEqual(result['status'], REVIEW_BLOCKED)
 
+    def test_inline_code_font_in_tables_and_prose(self):
+        source = ('| 参数 |\n| --- |\n| `MPC_XY_VEL_ALL` |\n\n'
+                  '调用 ``set(`x`)``，比较 `a < b && c`，跨行 `soft\nwrap`。\n\n'
+                  '<p><code>原生 HTML</code></p>\n\n'
+                  '```bash\necho `date`\n```\n\n'
+                  '    echo `date`\n')
+        for config, style in (({}, 'font-family: inherit;'),
+                              ({'inline_code_font': 'body'}, 'font-family: inherit;'),
+                              ({'inline_code_font': 'monospace'}, None)):
+            with self.subTest(config=config), patch.dict(MOCK_CFG['import_config'], config), \
+                    MarkdownImporter() as importer:
+                storage = importer._convert_md_to_storage(source)
+                soup = BeautifulSoup(storage, 'html.parser')
+                self.assertEqual(soup.select_one('td code').get_text(), 'MPC_XY_VEL_ALL')
+                self.assertEqual(
+                    [(tag.get_text(), tag.get('style')) for tag in soup.find_all('code')],
+                    [('MPC_XY_VEL_ALL', style), ('set(`x`)', style), ('a < b && c', style),
+                     ('soft\nwrap', style), ('原生 HTML', None)])
+                blocks = soup.find_all('ac:structured-macro', attrs={'ac:name': 'code'})
+                self.assertEqual(len(blocks), 2)
+                self.assertEqual(blocks[0].find('ac:plain-text-body').get_text(), 'echo `date`\n')
+                for block in blocks:
+                    self.assertNotIn('font-family', str(block))
+
+    def test_invalid_inline_code_font_fails_before_session_or_logs(self):
+        for value in ('', 'Arial', True, None, []):
+            with self.subTest(value=value), \
+                    patch.dict(MOCK_CFG['import_config'], inline_code_font=value), \
+                    patch('md_import.requests.Session') as session, \
+                    patch('md_import.os.makedirs') as mkdir:
+                with self.assertRaisesRegex(ValueError, 'import_config.inline_code_font'):
+                    MarkdownImporter()
+                session.assert_not_called()
+                mkdir.assert_not_called()
+
     def test_inline_code_comparisons_do_not_become_highlights(self):
         content = '使用 `flag==0`、`flag==1`、`flag==2`、`flag==3`，正文 ==高亮==。'
         storage = self.importer._convert_md_to_storage(content)
@@ -2772,6 +2807,21 @@ class TestMdExport(unittest.TestCase):
         md = self._convert('<p>hello</p>', page_name='无图页')
         self.assertNotIn('![', md)
         self.assertFalse((page_dir / '无图页.assets').exists())
+
+    def test_inline_code_font_roundtrip_keeps_markdown_backticks(self):
+        source = '| 参数 |\n| --- |\n| `MPC_XY_VEL_ALL` |\n\n调用 `set()`。\n'
+        exports = {}
+        with patch('md_import.SKILL_ROOT', self.tmp.name), \
+                patch('md_import.load_config', return_value=MOCK_CFG):
+            for mode in ('body', 'monospace'):
+                with self.subTest(mode=mode), \
+                        patch.dict(MOCK_CFG['import_config'], inline_code_font=mode), \
+                        MarkdownImporter() as importer:
+                    md = self._convert(importer._convert_md_to_storage(source))
+                    exports[mode] = md
+                    self.assertEqual(md.count('`MPC_XY_VEL_ALL`'), 1)
+                    self.assertIn('调用 `set()`。', md)
+        self.assertEqual(exports['body'], exports['monospace'])
 
     def test_table_to_markdown_table(self):
         html = ('<table><tbody><tr><th>H1</th><th>H2</th></tr>'

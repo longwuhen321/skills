@@ -61,6 +61,9 @@ import_config = {
     # 忽略首尾空白行；内部空行和注释计入。0 表示折叠所有非空代码块。
     "code_collapse_threshold": 10,
 
+    # Markdown 行内代码字体。body 继承周围正文的字体，monospace 使用站点的等宽代码字体。
+    "inline_code_font": "body",
+
     # 本地图片附件的默认显示宽度（px）：非负整数，0 表示不统一设置。
     # 源尺寸优先（路径尺寸参数、HTML width/height 属性或像素样式）；
     # 无源尺寸时只补宽度，高度按比例缩放，不修改原图。单页和树导入共用。

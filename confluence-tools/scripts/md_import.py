@@ -127,6 +127,10 @@ class MarkdownImporter:
         if type(self.code_collapse_threshold) is not int or self.code_collapse_threshold < 0:
             raise ValueError('import_config.code_collapse_threshold 必须为非负整数')
 
+        self.inline_code_font = import_cfg.get('inline_code_font', 'body')
+        if self.inline_code_font not in ('body', 'monospace'):
+            raise ValueError('import_config.inline_code_font 必须为 body 或 monospace')
+
         self.base_url = common['confluence_url'].rstrip('/')
         self.heading_math_mode = get_heading_math_mode(common)
         self.space_key = space_key or import_cfg.get('space', '')
@@ -656,6 +660,40 @@ class MarkdownImporter:
         parts.append(md_content[cursor:])
         return ''.join(parts), code_spans
 
+    def _render_markdown(self, source, extras=()):
+        if self.inline_code_font == 'monospace':
+            return markdown2.markdown(source, extras=list(extras))
+        # markdown2 marks only the <code> tags it generates. Source HTML keeps its attributes.
+        options = dict.fromkeys(extras)
+        options['html-classes'] = {'code': self._token}
+        rendered = markdown2.markdown(source, extras=options)
+        # Indented code blocks use the same class and go through the native code macro.
+        return rendered.replace(f'<pre><code class="{self._token}">', '<pre><code>')
+
+    def _apply_inline_code_font(self, storage):
+        marked_tag = f'<code class="{self._token}">'
+        if self.inline_code_font == 'monospace' or marked_tag not in storage:
+            return storage
+        # Edit just the generated opening tags. Macros, source code and CDATA can contain
+        # literal examples of the same markup and must retain the original bare tag.
+        protected_depth = 0
+
+        def format_tag(match):
+            nonlocal protected_depth
+            tag = match[0]
+            if tag == marked_tag and protected_depth == 0:
+                result = '<code style="font-family: inherit;">'
+            else:
+                result = tag.replace(marked_tag, '<code>')
+            name = match['name']
+            if name and name.lower() in ('ac:structured-macro', 'pre', 'code') and not tag.endswith('/>'):
+                protected_depth += -1 if match['closing'] else 1
+            return result
+
+        return re.sub(r'<!\[CDATA\[.*?\]\]>|<!--.*?-->|'
+                      r'<(?P<closing>/?)(?P<name>[\w:-]+)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>',
+                      format_tag, storage, flags=re.DOTALL)
+
     def _convert_protected_code_to_html(self, code_spans):
         """Build fenced macros directly from Markdown, before any HTML highlighting."""
         converted = {}
@@ -670,7 +708,7 @@ class MarkdownImporter:
                     body = re.sub('^' + re.escape(match['indent']), '', body, flags=re.MULTILINE)
                 converted[original] = self._code_macro(language, body, fenced=True)
             else:
-                rendered = markdown2.markdown(original).strip()
+                rendered = self._render_markdown(original).strip()
                 converted[original] = re.sub(
                     r'^<p>(.*)</p>\s*$', r'\1', rendered, flags=re.DOTALL)
         return converted
@@ -687,7 +725,7 @@ class MarkdownImporter:
             if ctype == 'fenced':
                 restored = restored.replace('<p>' + placeholder + '</p>', html)
             restored = restored.replace(placeholder, html)
-        return restored
+        return self._apply_inline_code_font(restored)
 
     def _protect_math_blocks(self, md_content):
         """用 HTML 占位符替换数学公式，防止被 markdown2 当作文本误处理"""
@@ -1144,7 +1182,7 @@ class MarkdownImporter:
         protected_md, math_blocks = self._protect_math_blocks(protected_md)
 
         # 2. 转换为HTML
-        html_content = markdown2.markdown(
+        html_content = self._render_markdown(
             protected_md,
             extras=["tables", "fenced-code-blocks", "cuddled-lists", "footnotes"])
 
