@@ -19,6 +19,7 @@ from bs4 import BeautifulSoup
 from common import (check_xhtml_balance, compile_inline_math_pattern,
                     inline_math_content)
 from math_compat import PROFILE, assess_formula, normalize_math_storage
+from mermaid_diagrams import MACRO as MERMAID_MACRO, diagram_sources
 
 
 # Use the same complete fence and exact-length inline delimiter in review and import.
@@ -61,6 +62,15 @@ def markdown_code_spans(source):
             kind = 'inline'
         yield kind, match
         offset = match.end()
+
+
+def fenced_code_parts(match):
+    """Take the language and literal code, removing only structural list/footnote indentation."""
+    info = match['info'].strip().split()
+    body = match['body'].replace('\r\n', '\n')
+    if match['indent']:
+        body = re.sub('^' + re.escape(match['indent']), '', body, flags=re.MULTILINE)
+    return info[0] if info else '', body
 
 
 def _sha256_bytes(data):
@@ -377,7 +387,7 @@ def _footnote_snapshot(storage, math_marker=''):
             name = macro.get('ac:name')
             if name in ('mathinline', 'mathblock'):
                 macro.decompose()
-            elif name == 'code':
+            elif name in ('code', MERMAID_MACRO):
                 body = macro.find('ac:plain-text-body')
                 code = soup.new_tag('code')
                 code.string = body.get_text() if body else ''
@@ -395,7 +405,7 @@ def _footnote_snapshot(storage, math_marker=''):
 
 def _review_footnotes(source, prose, issues):
     if '[^' not in prose:
-        return {'definitions': [], 'references': {}}
+        return {'definitions': [], 'references': {}}, None
     marker = '\ue000'
     while marker in source:
         marker = chr(ord(marker) + 1)
@@ -403,6 +413,7 @@ def _review_footnotes(source, prose, issues):
     while code_marker in source:
         code_marker = chr(ord(code_marker) + 1)
     parts, literal = [], []
+    diagram_indices = {}
 
     def append_prose(segment):
         cursor = 0
@@ -418,14 +429,25 @@ def _review_footnotes(source, prose, issues):
         append_prose(source[cursor:code.start()])
         # Give markdown2 a harmless code span. Restore its visible text after footnote parsing.
         token = f'{code_marker}{len(literal)}{code_marker}'
+        if kind == 'fenced' and fenced_code_parts(code)[0].lower() == 'mermaid':
+            diagram_indices[len(literal)] = len(diagram_indices)
         parts.append((code['indent'] or '') + '`' + token + '`')
         literal.append(code['body'] if kind == 'fenced' else code['literal'])
         cursor = code.end()
     append_prose(source[cursor:])
     parser = _FootnoteMarkdown()
     rendered = parser.convert(''.join(parts))
-    rendered = re.sub(re.escape(code_marker) + r'(\d+)' + re.escape(code_marker),
-                      lambda m: html.escape(literal[int(m[1])], quote=False), rendered)
+    token_pattern = re.escape(code_marker) + r'(\d+)' + re.escape(code_marker)
+    # markdown2 moves footnote diagrams to their displayed definitions at the end of the page.
+    diagram_order = []
+
+    def restore_literal(match):
+        index = int(match[1])
+        if index in diagram_indices:
+            diagram_order.append(diagram_indices[index])
+        return html.escape(literal[index], quote=False)
+
+    rendered = re.sub(token_pattern, restore_literal, rendered)
     snapshot = _footnote_snapshot(rendered, marker)
     emitted = {item['id'] for item in snapshot['definitions']}
     seen = set()
@@ -452,7 +474,7 @@ def _review_footnotes(source, prose, issues):
         offset = max(0, prose.find('[^' + label + ']'))
         issues.append(_issue('FOOTNOTE_DEFINITION_MISSING', 'error', source,
                              offset, f'脚注引用未能解析到定义: {label}'))
-    return snapshot
+    return snapshot, diagram_order if diagram_indices else None
 
 
 def review_markdown(source_path, artifact_dir, heading_math_mode='literal'):
@@ -480,7 +502,7 @@ def review_markdown(source_path, artifact_dir, heading_math_mode='literal'):
         source, counts, fixes, issues, compatibility, heading_math_mode)
     _check_unmatched_delimiters(source, residue, issues)
     attachments = _check_attachments(source_path, source, residue, issues)
-    footnotes = _review_footnotes(source, residue, issues)
+    footnotes, diagram_order = _review_footnotes(source, residue, issues)
 
     artifact_dir = Path(artifact_dir)
     review_path = artifact_dir / 'review.json'
@@ -521,6 +543,7 @@ def review_markdown(source_path, artifact_dir, heading_math_mode='literal'):
         'source_path': source_path,
         'review_path': review_path.resolve(),
         'candidate_text': candidate,
+        'mermaid_display_order': diagram_order,
         'candidate_bytes': candidate_bytes,
         'report': report,
     }
@@ -550,7 +573,7 @@ class _StorageSyntax(HTMLParser):
     def _open(self, tag, attrs, closed):
         _, code, math, suppressed = self.frames[-1]
         macro = dict(attrs).get('ac:name') if tag == 'ac:structured-macro' else None
-        code = code or tag in ('code', 'pre') or macro in ('code', 'noformat')
+        code = code or tag in ('code', 'pre') or macro in ('code', 'noformat', MERMAID_MACRO)
         if not code:
             if macro in ('mathinline', 'mathblock'):
                 self.counts[macro] += 1
@@ -598,6 +621,28 @@ class _StorageSyntax(HTMLParser):
 def validate_storage(result, storage_html, heading_math_mode):
     checks = []
     errors = []
+    source = result.get('candidate_text', '')
+    if 'mermaid' in source.lower():
+        fenced = (fenced_code_parts(match) for kind, match in markdown_code_spans(source)
+                  if kind == 'fenced')
+        expected = [body for language, body in fenced if language.lower() == 'mermaid']
+        if expected:
+            try:
+                order = result.get('mermaid_display_order')
+                if order is not None:
+                    if sorted(order) != list(range(len(expected))):
+                        raise ValueError('脚注排版后 Mermaid Diagram 数量与 Markdown 不符')
+                    expected = [expected[i] for i in order]
+                actual = diagram_sources(storage_html)
+                if actual != expected:
+                    raise ValueError('Mermaid Diagram 数量、顺序或源码与 Markdown 不符')
+                for number, body in enumerate(expected, 1):
+                    if not body.strip():
+                        raise ValueError(f'第 {number} 张 Mermaid Diagram 源码为空')
+            except ValueError as exc:
+                errors.append(str(exc))
+            checks.append({'check': 'mermaid_source_integrity', 'passed': not errors,
+                           'detail': {'expected': len(expected)}})
     footnotes = result['report'].get('footnotes')
     if footnotes and (footnotes['definitions'] or footnotes['references']):
         actual = _footnote_snapshot(storage_html)

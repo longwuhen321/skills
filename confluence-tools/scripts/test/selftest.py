@@ -886,200 +886,208 @@ class TestMdImport(unittest.TestCase):
             self.assertEqual(macro.findtext('{urn:ac}plain-text-body'), body)
             self.assertEqual(len(root.findall('.//{urn:ac}structured-macro')), 1)
 
-    def test_mermaid_is_readable_until_an_attachment_is_verified(self):
-        from xml.etree import ElementTree as ET
-        source = 'flowchart TD\n    A["原文"] --> B\n'
-        ticks = chr(96) * 3
-        storage = self.importer._convert_md_to_storage(ticks + 'mermaid\n' + source + ticks)
-        root = ET.fromstring('<root xmlns:ac="urn:ac">' + storage + '</root>')
-        macro = root.find('.//{urn:ac}structured-macro')
-        self.assertEqual(macro.findtext("{urn:ac}parameter[@{urn:ac}name='title']"), 'Mermaid')
-        self.assertEqual(macro.findtext('{urn:ac}plain-text-body'), source)
-
-    def test_mermaid_reuse_preserves_literals_and_gives_each_macro_its_own_id(self):
-        from gliffy_diagrams import Diagram, publish_diagrams
-        from xml.etree import ElementTree as ET
-        ticks = chr(96) * 3
-        graph = 'flowchart TD\n A-->B\n'
-        fence = ticks + 'mermaid\n' + graph + ticks
-        storage = self.importer._convert_md_to_storage(fence + '\n\n' + fence)
-        literal = '<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA['
-        literal += storage.replace(']]>', ']]]]><![CDATA[>') + ']]></ac:plain-text-body></ac:structured-macro>'
-        with patch('gliffy_diagrams.GliffyPage', autospec=True) as page:
-            page.return_value.resolve.return_value = Diagram('图一', 2, 400)
-            result, errors = publish_diagrams(literal + storage, self.importer.session, 'http://test', '42')
-            page.return_value.resolve.assert_called_once_with(graph)
-            page.return_value.verify.assert_called_once()
-        self.assertEqual(errors, [])
-        self.assertTrue(result.startswith(literal))
-        tree = ET.fromstring('<root xmlns:ac="urn:ac">' + result + '</root>')
-        diagrams = tree.findall(".//{urn:ac}structured-macro[@{urn:ac}name='gliffy']")
-        self.assertEqual(len({m.get('{urn:ac}macro-id') for m in diagrams}), 2)
-        self.assertTrue(all(m.findtext("{urn:ac}parameter[@{urn:ac}name='pagePin']") == '2' for m in diagrams))
-
-    def test_gliffy_native_save_and_lost_response_are_reused_by_source(self):
-        import io
+    @staticmethod
+    def _mermaid_view(sources, doubled=True):
         import json
-        from gliffy_diagrams import publish_diagrams
-        from contextlib import redirect_stdout
-        from urllib.parse import urlsplit
-        graph = 'flowchart TD\n A-->B\n'
-        ticks = chr(96) * 3
-        storage = self.importer._convert_md_to_storage(ticks + 'mermaid\n' + graph + ticks)
-        name = 'Mermaid-' + hashlib.sha256(graph.encode()).hexdigest()[:24]
-        picture = io.BytesIO()
-        Image.new('RGB', (20, 12)).save(picture, format='PNG')
-        figure = dict(svg='<svg xmlns="http://www.w3.org/2000/svg"/>', type='flowchart-v2',
-                      width=10, height=6, png=picture.getvalue())
-        for lost_response in (False, True):
-            saved = []
-            def service(method, url, **kwargs):
-                path = urlsplit(url).path
-                response = requests.Response()
-                response.status_code = 200
-                response.url = url
-                data = None
-                if path.endswith('/child/attachment'):
-                    entries = [{'id': '7', 'title': name, 'version': {'number': 1},
-                                'metadata': {'mediaType': 'application/gliffy+json'}},
-                               {'id': '8', 'title': name + '.png', 'version': {'number': 1},
-                                'metadata': {'mediaType': 'image/png'}}] if saved else []
-                    data = {'results': entries, '_links': {}}
-                elif path.endswith('/com.gliffy.template.blank'):
-                    data = {'gon': {'contentType': 'application/gliffy+json',
-                                    'stage': {'objects': []}, 'metadata': {}}}
-                elif path.endswith('/viewpage.action'):
-                    response._content = b'<meta name="ajs-atl-token" content="test-token">'
-                elif path.endswith('/1.0/diagrams'):
-                    self.assertEqual(method, 'POST')
-                    self.assertEqual(kwargs['data'], {'ceoid': '42', 'title': name})
-                    self.assertEqual(kwargs['files']['image'][1], figure['png'])
-                    saved.append(json.loads(kwargs['files']['gon'][1]))
-                    response.status_code = 500 if lost_response else 200
-                    data = {'name': name}
-                elif path.endswith('/diagrams/7'):
-                    data = {'name': name, 'pageId': '42', 'version': 1, 'gon': saved[0]}
-                elif path.endswith('/convert/view'):
-                    data = {'value': '<span class="gliffy-container" data-ceoid="42" data-filename="' + name +
-                            '" data-full="/viewer" data-edit="/editor"><img class="gliffy-image" src="/img"></span>'}
-                elif path == '/img':
-                    response._content = picture.getvalue()
-                elif path == '/viewer':
-                    response._content = b'<title>Gliffy Diagram for Confluence</title>'
-                elif path == '/editor':
-                    response.status_code = 500
-                    response._content = b'error'
-                else:
-                    self.fail('Unexpected request: ' + path)
-                if data is not None:
-                    response._content = json.dumps(data).encode('utf-8')
-                return response
-            with self.subTest(lost_response=lost_response), \
-                    patch.object(self.importer.session, 'request', side_effect=service), \
-                    patch('gliffy_diagrams.render_mermaid', return_value=figure) as render, \
-                    redirect_stdout(io.StringIO()) as stdout:
-                first, errors = publish_diagrams(storage, self.importer.session, 'http://test', '42')
-                self.assertEqual(errors, [])
-                again, errors = publish_diagrams(storage, self.importer.session, 'http://test', '42')
-                self.assertEqual((again, errors), (first, []))
-                render.assert_called_once_with(graph)
-                self.assertEqual(len(saved), 1)
-                self.assertEqual(saved[0]['embeddedResources']['resources'][0]['source'], graph)
-                self.assertIn('编辑入口未验证', stdout.getvalue())
-                self.assertIn('HTTP 500', stdout.getvalue())
+        blocks = []
+        for number, source in enumerate(sources, 1):
+            payload = json.dumps(source, ensure_ascii=False).replace('<', r'\u003c')
+            if doubled:
+                payload = '"' + payload + '"'
+            blocks.append(f'<div class="conf-macro" data-macro-name="mermaiddiagram">'
+                          f'<div class="wwmc-mermaid" id="wwmc-mermaid-{number}"></div>'
+                          f'<script type="application/json" class="wwmc-code" data-uuid="{number}">'
+                          f'//<![CDATA[\n{payload}\n//]]>\n</script></div>')
+        return ''.join(blocks)
 
-    def test_gliffy_preview_error_preserves_failed_fence_and_returns_failure(self):
-        from gliffy_diagrams import Diagram, DiagramError, publish_diagrams
+    def test_mermaid_native_fences_preserve_literal_code_and_have_independent_ids(self):
+        from mermaid_diagrams import diagram_sources
+        from xml.etree import ElementTree as ET
         ticks = chr(96) * 3
-        source = ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks
-        storage = self.importer._convert_md_to_storage(source)
-        with patch('gliffy_diagrams.GliffyPage', autospec=True) as page:
-            page.return_value.resolve.return_value = Diagram('n', 1, 12)
-            page.return_value.verify.side_effect = DiagramError('preview missing')
-            body, errors = publish_diagrams(storage, self.importer.session, 'http://test', '42')
-        self.assertEqual(body, storage)
-        self.assertIn('preview missing', errors[0])
-        path = Path(self.tmp.name) / 'source.md'
-        path.write_text(source, encoding='utf-8')
-        with patch.object(self.importer, '_find_page_by_title', return_value=('NOT_FOUND', None, None)), \
-                patch.object(self.importer, '_create_page', return_value=('42', 1)) as create, \
-                patch('md_import.publish_diagrams', return_value=(storage, errors)), \
-                patch.object(self.importer, '_update_page') as update:
-            self.assertFalse(self.importer.import_markdown(path))
-            self.assertIn('flowchart TD', create.call_args.args[1])
-            update.assert_not_called()
+        graph = 'flowchart TD\n    A["$x$ & ==原样== \\\\ ]]> <hr> ![x](missing)"] --> B\n\n'
+        source = ticks + 'MerMaiD\n' + graph + ticks + '\n\n~~~~mermaid\n' + graph + '~~~~'
+        storage = self.importer._convert_md_to_storage(source.replace('\n', '\r\n'))
+        self.assertEqual(diagram_sources(storage), [graph, graph])
+        root = ET.fromstring('<root xmlns:ac="urn:ac">' + storage + '</root>')
+        diagrams = root.findall(".//{urn:ac}structured-macro[@{urn:ac}name='mermaiddiagram']")
+        self.assertEqual(len({d.attrib['{urn:ac}macro-id'] for d in diagrams}), 2)
+        self.assertTrue(all(len(d) == 1 for d in diagrams))
+        with patch.object(self.importer, '_upload_attachment') as upload:
+            self.assertEqual(self.importer._convert_md_links(storage, 'test.md', 42), storage)
+            upload.assert_not_called()
 
-    def test_gliffy_tree_resume_reuses_page_and_skips_identical_body(self):
-        from gliffy_diagrams import Diagram
-        ticks = chr(96) * 3
-        source = ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks
-        path = Path(self.tmp.name) / 'tree.md'
-        path.write_text(source, encoding='utf-8')
-        storage = self.importer._convert_md_to_storage(source)
-        self.importer._prepared_storage[str(path.resolve())] = storage
-        plan = {'title': 'tree', 'status': 'new', 'md_path': str(path),
+    def test_mermaid_preflight_checks_literal_sources_in_order(self):
+        from mermaid_diagrams import diagram_macro
+        source = Path(self.tmp.name) / 'mixed.md'
+        a = 'flowchart LR\n A["$x$ ==lit== <br> ]]>"] --> B\n'
+        b = 'sequenceDiagram\n A->>B: test\n'
+        source.write_text('~~~~mermaid\n' + a + '~~~~\n\n~~~~mermaid\n' + b + '~~~~\n', encoding='utf-8')
+        for label, storage, expected in (
+                ('valid', diagram_macro(a) + diagram_macro(b), True),
+                ('missing', diagram_macro(a), False),
+                ('order', diagram_macro(b) + diagram_macro(a), False),
+                ('whitespace', diagram_macro(a.lstrip().replace('\n A', '\nA')) + diagram_macro(b), False)):
+            with self.subTest(label=label):
+                result = review_markdown(source, Path(self.tmp.name) / label)
+                self.assertTrue(result['passed'])
+                valid, errors = validate_storage(result, storage, 'literal')
+                self.assertEqual(valid, expected, errors)
+        source.write_text('~~~mermaid\n\n~~~\n', encoding='utf-8')
+        result = review_markdown(source, Path(self.tmp.name) / 'empty')
+        self.assertFalse(validate_storage(result, diagram_macro('\n'), 'literal')[0])
+
+    def test_mermaid_preview_checks_plugin_resources_and_space_or_page_context(self):
+        from mermaid_diagrams import RESOURCE, diagram_sources, verify_preview
+        graphs = ['flowchart LR\n A["中文 \\\\ ]]>"] --> B\n', 'sequenceDiagram\n A->>B: hi\n']
+        for context in (None, '42'):
+            with self.subTest(context=context), patch.object(self.importer.session, 'request') as request:
+                request.return_value = FakeResponse(json_data={
+                    'webresource': {'keys': [RESOURCE]}, 'value': self._mermaid_view(graphs, doubled=bool(context))})
+                verify_preview(self.importer.session, 'https://test/wiki', graphs, 'TEST', context)
+                request.assert_called_once()
+                args, kwargs = request.call_args
+                self.assertEqual(args, ('POST', 'https://test/wiki/rest/api/contentbody/convert/view'))
+                self.assertEqual(kwargs['params']['spaceKeyContext'], 'TEST')
+                self.assertEqual(kwargs['params'].get('contentId'), context)
+                self.assertEqual(kwargs['json'].get('content', {}).get('id'), context)
+                self.assertEqual(diagram_sources(kwargs['json']['value']), graphs)
+        with patch.object(self.importer.session, 'request') as request:
+            with self.assertRaisesRegex(ValueError, '源码为空'):
+                verify_preview(self.importer.session, 'https://test', [' \n'], 'TEST')
+            request.assert_not_called()
+
+    def test_mermaid_footnote_diagram_is_verified_in_display_order(self):
+        from mermaid_diagrams import diagram_sources
+        source = Path(self.tmp.name) / 'footnote.md'
+        source.write_text('正文[^n]。\n\n[^n]: 注解\n\n    ~~~mermaid\n    flowchart LR\n'
+                          '     A["==原样== $x$ ]]>"]-->B\n    ~~~\n\n后续正文。\n\n'
+                          '~~~mermaid\nflowchart TD\n C-->D\n~~~\n', encoding='utf-8')
+        result = review_markdown(source, Path(self.tmp.name) / 'review')
+        storage = self.importer._convert_md_to_storage(result['candidate_text'])
+        self.assertEqual([s.splitlines()[0] for s in diagram_sources(storage)], ['flowchart TD', 'flowchart LR'])
+        valid, errors = validate_storage(result, storage, 'literal')
+        self.assertTrue(valid, errors)
+        self.assertFalse(validate_storage(result, storage.replace('==原样==', '原样'), 'literal')[0])
+
+    def test_mermaid_view_rejects_unknown_macro_mismatch_and_invalid_payload(self):
+        from mermaid_diagrams import verify_view
+        a, b = 'flowchart LR\n A-->B\n', 'flowchart LR\n B-->C\n'
+        good = self._mermaid_view([a, b])
+        for view in ('Unknown macro: mermaiddiagram', self._mermaid_view([a]),
+                     self._mermaid_view([b, a]), good.replace('"2"', '"1"'),
+                     good.replace('wwmc-mermaid-1', 'different'),
+                     good.replace('""flowchart', 'invalid')):
+            with self.subTest(view=view), self.assertRaises(ValueError):
+                verify_view(view, [a, b])
+
+    def test_mermaid_preview_failure_blocks_new_existing_and_tree_writes(self):
+        source = Path(self.tmp.name) / 'source.md'
+        source.write_text('~~~mermaid\nflowchart LR\n A-->B\n~~~\n', encoding='utf-8')
+        plan = {'title': 'source', 'status': 'new', 'md_path': str(source),
                 'parent_title': None, 'page_id': None, 'version': None, 'children': []}
-        macro = Diagram('既有图', 1, 15).macro('42', 0)
-        html_view = '<span class="gliffy-container" data-ceoid="42" data-filename="既有图"><img class="gliffy-image" src="/img"></span>'
-        current = {'title': 'tree', 'version': 1, 'storage': storage,
-                   'raw': {'body': {'view': {'value': html_view}}}}
-        def update(_pid, _title, body, version):
-            current.update(storage=body, version=version + 1)
-            return '42', version + 1
-        with patch.object(self.importer, '_create_page', return_value=('42', 1)) as create, \
-                patch('md_import.fetch_page', side_effect=lambda *args, **kwargs: current.copy()), \
-                patch('md_import.publish_diagrams', side_effect=[(storage, ['失败']), (macro, []), (macro, [])]), \
-                patch.object(self.importer, '_update_page', side_effect=update) as write:
+        with patch.object(self.importer.session, 'request', return_value=FakeResponse(
+                json_data={'value': 'Unknown macro', 'webresource': {'keys': []}})) as request, \
+                patch.object(self.importer, '_create_page') as create, \
+                patch.object(self.importer, '_update_page') as update, \
+                patch.object(self.importer, '_upload_attachment') as upload:
+            for lookup in (('NOT_FOUND', None, None), ('FOUND', '42', 1)):
+                with patch.object(self.importer, '_find_page_by_title', return_value=lookup):
+                    self.assertFalse(self.importer.import_markdown(source))
+            self.assertEqual(self.importer._execute_plan(plan)['status'], 'failed')
+            self.assertEqual(request.call_count, 3)
+            create.assert_not_called()
+            update.assert_not_called()
+            upload.assert_not_called()
+
+    def test_mermaid_single_import_writes_native_body_once_and_checks_storage_and_view(self):
+        from mermaid_diagrams import RESOURCE, diagram_sources
+        source = Path(self.tmp.name) / 'source.md'
+        graph = 'flowchart LR\n A["中文"] --> B\n'
+        source.write_text('~~~mermaid\n' + graph + '~~~\n', encoding='utf-8')
+        for readback in ('valid', 'wrong-storage', 'wrong-view'):
+            saved = {}
+            def service(method, url, **kwargs):
+                if method == 'POST' and url.endswith('/convert/view'):
+                    self.assertEqual(diagram_sources(kwargs['json']['value']), [graph])
+                    return FakeResponse(json_data={'value': self._mermaid_view([graph]),
+                                                   'webresource': {'keys': [RESOURCE]}})
+                if method == 'POST' and url.endswith('/rest/api/content'):
+                    self.assertFalse(saved)
+                    saved['storage'] = kwargs['json']['body']['storage']['value']
+                    self.assertEqual(diagram_sources(saved['storage']), [graph])
+                    return FakeResponse(json_data={'id': '42', 'version': {'number': 1}})
+                if method == 'GET' and url.endswith('/rest/api/content/42'):
+                    storage = '<p/>' if readback == 'wrong-storage' else saved['storage']
+                    view = '<p/>' if readback == 'wrong-view' else self._mermaid_view([graph])
+                    return FakeResponse(json_data={'id': '42', 'title': 'source', 'space': {'key': 'TEST'},
+                                                   'version': {'number': 1}, 'body': {'storage': {'value': storage},
+                                                                                    'view': {'value': view}}})
+                self.fail(f'Unexpected request: {method} {url}')
+            with self.subTest(readback=readback), \
+                    patch.object(self.importer, '_find_page_by_title', return_value=('NOT_FOUND', None, None)), \
+                    patch.object(self.importer.session, 'request', side_effect=service):
+                self.assertEqual(self.importer.import_markdown(source), '42' if readback == 'valid' else False)
+
+    def test_mermaid_resume_reuses_page_after_failed_readback(self):
+        graph = 'flowchart LR\n A-->B\n'
+        source = Path(self.tmp.name) / 'tree.md'
+        source.write_text('~~~mermaid\n' + graph + '~~~\n', encoding='utf-8')
+        plan = {'title': 'tree', 'status': 'new', 'md_path': str(source),
+                'parent_title': None, 'page_id': None, 'version': None, 'children': []}
+        current = {'title': 'tree', 'version': 1, 'raw': {'body': {'view': {'value': '<p/>'}}}}
+        def create(_title, storage, _parent):
+            current['storage'] = storage
+            return '42', 1
+        with patch('md_import.verify_preview'), \
+                patch('md_import.fetch_page', side_effect=lambda *args, **kwargs: current), \
+                patch.object(self.importer, '_create_page', side_effect=create) as create_page, \
+                patch.object(self.importer, '_update_page') as update:
             self.assertEqual(self.importer._execute_plan(plan)['status'], 'failed')
             self.assertEqual((plan['page_id'], plan['version']), ('42', 1))
             self.assertFalse(plan.get('completed'))
+            current['raw']['body']['view']['value'] = self._mermaid_view([graph])
             self.assertEqual(self.importer._execute_plan(plan)['status'], 'update')
+            self.assertEqual(plan['version'], 1)
             self.assertTrue(plan['completed'])
-            self.assertEqual(plan['version'], 2)
+            create_page.assert_called_once()
+            update.assert_not_called()
+
+    def test_mermaid_unfinished_old_checkpoint_updates_gliffy_once(self):
+        from mermaid_diagrams import diagram_sources
+        graph = 'flowchart LR\n A-->B\n'
+        source = Path(self.tmp.name) / 'tree.md'
+        source.write_text('~~~mermaid\n' + graph + '~~~\n', encoding='utf-8')
+        plan = {'title': 'tree', 'status': 'update', 'md_path': str(source), 'parent_title': None,
+                'page_id': '42', 'version': 2, 'children': []}
+        current = {'title': 'tree', 'version': 2, 'storage': '<ac:structured-macro ac:name="gliffy"/>',
+                   'raw': {'body': {'view': {'value': self._mermaid_view([graph])}}}}
+        def update(page_id, _title, body, version):
+            self.assertEqual(diagram_sources(body), [graph])
+            current.update(storage=body, version=version + 1)
+            return page_id, version + 1
+        with patch('md_import.verify_preview'), patch('md_import.fetch_page', return_value=current), \
+                patch.object(self.importer, '_create_page') as create, \
+                patch.object(self.importer, '_update_page', side_effect=update) as write:
+            self.assertEqual(self.importer._execute_plan(plan)['status'], 'update')
+            self.assertEqual(plan['version'], 3)
             plan['completed'] = False
             self.assertEqual(self.importer._execute_plan(plan)['status'], 'update')
-            self.assertEqual(plan['version'], 2)
-            create.assert_called_once()
+            self.assertEqual(plan['version'], 3)
+            create.assert_not_called()
             write.assert_called_once()
 
-    def test_gliffy_rejects_conflicting_name_and_foreign_origin(self):
-        from gliffy_diagrams import DiagramError, GliffyPage
-        page = GliffyPage(self.importer.session, 'https://test/wiki', '42')
-        source = 'flowchart TD\n A-->B\n'
-        page.titles = {'Mermaid-' + hashlib.sha256(source.encode()).hexdigest()[:24] + '.png'}
-        with patch.object(page, '_request') as request:
-            with self.assertRaisesRegex(DiagramError, '同名'):
-                page.resolve(source)
-            with self.assertRaisesRegex(DiagramError, '另一个站点'):
-                page._url('//other.example/image')
-            request.assert_not_called()
-
-    def test_gliffy_foreign_preview_missing_registration_or_wrong_owner_is_rejected(self):
-        from gliffy_diagrams import Diagram, DiagramError, GliffyPage, published_view_matches
-        page = GliffyPage(self.importer.session, 'https://test/wiki', '42')
-        diagram = Diagram('my diagram', 1, 10)
-        macro = diagram.macro('42', 0)
-        for preview in ('<p>Unknown macro</p>', '<span class="gliffy-container" data-ceoid="91" '
-                        'data-filename="my diagram"><img class="gliffy-image" src="/img"></span>'):
-            with self.subTest(preview=preview), patch.object(page, '_request') as request:
-                request.return_value.json.return_value = {'value': preview}
-                with self.assertRaisesRegex(DiagramError, '未渲染'):
-                    page.verify(diagram, macro)
-                self.assertFalse(published_view_matches(macro, preview, '42'))
-
-    def test_gliffy_does_not_publish_over_a_concurrent_page_edit(self):
-        ticks = chr(96) * 3
-        path = Path(self.tmp.name) / 'source.md'
-        path.write_text(ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks, encoding='utf-8')
+    def test_mermaid_does_not_publish_over_a_concurrent_page_edit(self):
+        source = Path(self.tmp.name) / 'source.md'
+        source.write_text('~~~mermaid\nflowchart TD\n A-->B\n~~~\n', encoding='utf-8')
         with patch.object(self.importer, '_find_page_by_title', return_value=('FOUND', '42', 2)), \
-                patch('md_import.fetch_page', return_value={'title': 'source', 'version': 3, 'storage': '<p>用户修改</p>'}), \
-                patch('md_import.publish_diagrams') as diagrams, patch.object(self.importer, '_update_page') as update:
-            self.assertFalse(self.importer.import_markdown(path))
+                patch('md_import.verify_preview'), \
+                patch('md_import.fetch_page', return_value={'title': 'source', 'version': 3, 'storage': '用户修改'}), \
+                patch.object(self.importer, '_update_page') as update:
+            self.assertFalse(self.importer.import_markdown(source))
             update.assert_not_called()
-            diagrams.assert_not_called()
 
-    def test_gliffy_semantic_comparison_keeps_code_whitespace(self):
-        from gliffy_diagrams import same_storage
+    def test_mermaid_semantic_comparison_keeps_code_whitespace(self):
+        from mermaid_diagrams import same_storage
         before = ('<ac:structured-macro ac:name="code"><ac:parameter ac:name="theme">Confluence</ac:parameter>'
                   '<ac:parameter ac:name="language">cpp</ac:parameter>'
                   '<ac:plain-text-body><![CDATA[    x\\y]]></ac:plain-text-body></ac:structured-macro>')
@@ -1090,8 +1098,16 @@ class TestMdImport(unittest.TestCase):
         self.assertTrue(same_storage(before, after))
         self.assertFalse(same_storage(before, after.replace('    x', '   x')))
 
+    def test_mermaid_reimport_recognizes_named_html_entities_and_literal_cdata(self):
+        from mermaid_diagrams import diagram_macro, same_storage
+        graph = 'flowchart LR\n A["&nbsp;"]-->B\n'
+        before = '<p>A&nbsp;B</p>' + diagram_macro(graph)
+        after = '<p>A\u00a0B</p>' + diagram_macro(graph)
+        self.assertTrue(same_storage(before, after))
+        self.assertFalse(same_storage(before, after.replace('&nbsp;', '\u00a0')))
+
     def test_raw_html_and_literal_nested_fences_do_not_publish_diagrams(self):
-        from gliffy_diagrams import mermaid_blocks
+        from mermaid_diagrams import diagram_sources
         from xml.etree import ElementTree as ET
         ticks = chr(96) * 3
         source = '~~~~DemoLang\n' + ticks + 'mermaid\nflowchart TD\n A-->B\n' + ticks + '\n~~~~'
@@ -1099,9 +1115,9 @@ class TestMdImport(unittest.TestCase):
         macro = ET.fromstring('<root xmlns:ac="urn:ac">' + storage + '</root>').find('.//{urn:ac}structured-macro')
         self.assertEqual(macro.findtext("{urn:ac}parameter[@{urn:ac}name='title']"), 'DemoLang')
         self.assertEqual(macro.findtext('{urn:ac}plain-text-body'), source.split('\n', 1)[1][:-4])
-        self.assertEqual(list(mermaid_blocks(storage)), [])
+        self.assertEqual(diagram_sources(storage), [])
         html = '<pre><code class="language-mermaid">flowchart TD\n A-->B\n</code></pre>'
-        self.assertEqual(list(mermaid_blocks(self.importer._convert_code_blocks(html))), [])
+        self.assertEqual(diagram_sources(self.importer._convert_code_blocks(html)), [])
 
 
     def test_math_protect_restore_roundtrip(self):

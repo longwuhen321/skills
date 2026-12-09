@@ -44,9 +44,9 @@ from common import (SKILL_ROOT, build_block_template, build_toc_macro,
                     normalize_heading_inline_math, request_with_retry,
                     validate_toc_macro_parameters)
 from debug_utils import cleanup_debug
-from gliffy_diagrams import mermaid_blocks, publish_diagrams, published_view_matches, same_storage
+from mermaid_diagrams import diagram_macro, diagram_sources, same_storage, verify_preview, verify_view
 from math_compat import MathCompatibilityError, normalize_math_storage
-from md_preflight import (FENCED_CODE, PreflightRun, markdown_code_spans,
+from md_preflight import (FENCED_CODE, PreflightRun, fenced_code_parts, markdown_code_spans,
                           validate_storage, apply_review_fixes,
                           block_review, REVIEW_CLEAN, REVIEW_FIXABLE,
                           REVIEW_BLOCKED)
@@ -696,32 +696,25 @@ class MarkdownImporter:
 
     def _convert_protected_code_to_html(self, code_spans):
         """Build fenced macros directly from Markdown, before any HTML highlighting."""
-        converted = {}
+        converted = []
         for kind, original in code_spans:
             if kind == 'fenced':
-                match = FENCED_CODE.fullmatch(original)
-                info = match['info'].strip().split()
-                language = info[0] if info else ''
-                body = match['body'].replace('\r\n', '\n')
-                if match['indent']:
-                    # List/footnote indentation is structural, indentation below it is code.
-                    body = re.sub('^' + re.escape(match['indent']), '', body, flags=re.MULTILINE)
-                converted[original] = self._code_macro(language, body, fenced=True)
+                language, body = fenced_code_parts(FENCED_CODE.fullmatch(original))
+                converted.append(self._code_macro(language, body, fenced=True))
             else:
                 rendered = self._render_markdown(original).strip()
-                converted[original] = re.sub(
-                    r'^<p>(.*)</p>\s*$', r'\1', rendered, flags=re.DOTALL)
+                converted.append(re.sub(r'^<p>(.*)</p>\s*$', r'\1', rendered, flags=re.DOTALL))
         return converted
 
     def _restore_code_spans(self, html_content, code_spans, converted_code_html):
         """将 HTML 中的代码占位符还原为 markdown2 转换后的 HTML 代码标签"""
         restored = html_content
-        for i, (ctype, original) in enumerate(code_spans):
+        for i, (ctype, _) in enumerate(code_spans):
             if ctype == 'fenced':
                 placeholder = f'<!-- CODE_FENCED_{i+1}_{self._token} -->'
             else:
                 placeholder = f'<!-- CODE_INLINE_{i+1}_{self._token} -->'
-            html = converted_code_html.get(original, '')
+            html = converted_code_html[i]
             if ctype == 'fenced':
                 restored = restored.replace('<p>' + placeholder + '</p>', html)
             restored = restored.replace(placeholder, html)
@@ -850,6 +843,8 @@ class MarkdownImporter:
         return ''.join(result_parts)
 
     def _code_macro(self, language, content, count_text=None, *, fenced=False):
+        if fenced and language.lower() == 'mermaid':
+            return diagram_macro(content)
         language_map = {
             'c': 'cpp', 'c++': 'cpp', 'cpp': 'cpp',
             'c#': 'csharp', 'csharp': 'csharp',
@@ -869,9 +864,7 @@ class MarkdownImporter:
         collapse = 'true' if line_count > self.code_collapse_threshold else 'false'
         mapped = language_map.get(language.lower(), 'none')
         title = ''
-        if fenced and language.lower() == 'mermaid':
-            title = '<ac:parameter ac:name="title">Mermaid</ac:parameter>'
-        elif fenced and mapped == 'none' and language.lower() not in ('', 'none', 'text', 'plain', 'plaintext'):
+        if fenced and mapped == 'none' and language.lower() not in ('', 'none', 'text', 'plain', 'plaintext'):
             title = f'<ac:parameter ac:name="title">{html.escape(language)}</ac:parameter>'
         # CDATA is already literal. Only the CDATA terminator needs splitting.
         cdata = content.replace(']]>', ']]]]><![CDATA[>')
@@ -1250,10 +1243,21 @@ class MarkdownImporter:
         print(f"ℹ️ 检测到 {heading_count} 个子标题（阈值 {self.toc_min_headings}），已自动插入目录宏")
         return toc_macro + html_content
 
-    def _finish_page_body(self, html_content, md_path, page_id, title, version,
+    def _preview_page_diagrams(self, html_content, title, context_page_id):
+        try:
+            sources = diagram_sources(html_content)
+            if sources:
+                verify_preview(self.session, self.base_url, sources, self.space_key, context_page_id)
+                if not self._validated_target_unchanged():
+                    return None
+            return sources
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            print(f'❌ {title} 的 Mermaid Diagram 预览失败：{exc}')
+            return None
+
+    def _finish_page_body(self, html_content, md_path, page_id, title, version, diagrams,
                           *, deferred=False, ancestors=None):
-        """Resolve page-owned assets. A new page already holds the readable source fallback."""
-        has_diagrams = any(mermaid_blocks(html_content))
+        """Resolve ordinary attachments and check that published diagrams carry the source."""
         try:
             previous = html_content
             if deferred:
@@ -1262,15 +1266,10 @@ class MarkdownImporter:
                     raise ValueError('图表处理前页面版本已变化')
                 version = existing['version']
                 previous = existing['storage']
-            if has_diagrams and not self._validated_target_unchanged():
+            if diagrams and not self._validated_target_unchanged():
                 raise ValueError('图表处理前源文件已变化')
             candidate = self._convert_md_links(html_content, md_path, page_id)
-            candidate, errors = publish_diagrams(candidate, self.session, self.base_url, page_id)
-            for message in errors:
-                print(f'❌ {title}：{message}')
-            if deferred and errors:
-                return version, False
-            if has_diagrams and not self._validated_target_unchanged():
+            if diagrams and not self._validated_target_unchanged():
                 raise ValueError('待发布图表的源文件已变化')
             changed = candidate != previous
             if deferred:
@@ -1281,13 +1280,13 @@ class MarkdownImporter:
                 if not updated:
                     return version, False
                 version = number
-            if has_diagrams and not errors:
+            if diagrams:
                 saved = fetch_page(self.session, self.base_url, page_id,
                                    expand='version,space,body.storage,body.view')
-                if (saved['version'] != version or not published_view_matches(
-                        candidate, saved['raw']['body']['view']['value'], page_id)):
-                    raise ValueError('发布版本或正文中的 Gliffy 图表未通过回读核对')
-            return version, not errors
+                if saved['version'] != version or diagram_sources(saved['storage']) != diagrams:
+                    raise ValueError('发布版本或 Mermaid Diagram 正文源码未通过回读核对')
+                verify_view(saved['raw']['body']['view']['value'], diagrams)
+            return version, True
         except (requests.RequestException, ValueError, KeyError, OSError) as exc:
             print(f'❌ {title} 附件或正文核验失败：{exc}')
             return version, False
@@ -1321,7 +1320,10 @@ class MarkdownImporter:
             return False
         if not self._validated_target_unchanged():
             return False
-        deferred = lookup == LOOKUP_FOUND and any(mermaid_blocks(html_content))
+        diagrams = self._preview_page_diagrams(html_content, title, existing_id or parent_id)
+        if diagrams is None:
+            return False
+        deferred = lookup == LOOKUP_FOUND and bool(diagrams)
         if deferred:
             page_id, current_version = existing_id, existing_version
         elif lookup == LOOKUP_FOUND:
@@ -1334,7 +1336,7 @@ class MarkdownImporter:
             return False
 
         current_version, body_ok = self._finish_page_body(
-            html_content, source_path, page_id, title, current_version, deferred=deferred)
+            html_content, source_path, page_id, title, current_version, diagrams, deferred=deferred)
         if not body_ok:
             return False
 
@@ -1652,7 +1654,11 @@ class MarkdownImporter:
                 return {'title': title, 'status': 'failed',
                         'page_id': None, 'children': []}
 
-        deferred = bool(existing_id and not synthetic and any(mermaid_blocks(html_content)))
+        diagrams = [] if synthetic else self._preview_page_diagrams(
+            html_content, title, existing_id or target_parent or parent_id)
+        if diagrams is None:
+            return {'title': title, 'status': 'failed', 'page_id': existing_id, 'children': []}
+        deferred = bool(existing_id and diagrams)
         if deferred:
             page_id, current_version = existing_id, existing_version
         elif existing_id:
@@ -1692,7 +1698,7 @@ class MarkdownImporter:
             if deferred and status == 'move':
                 ancestors = target_parent if target_parent is not None else []
             current_version, body_ok = self._finish_page_body(
-                html_content, plan['md_path'], page_id, title, current_version,
+                html_content, plan['md_path'], page_id, title, current_version, diagrams,
                 deferred=deferred, ancestors=ancestors)
             if current_version != plan['version']:
                 plan['version'] = current_version
