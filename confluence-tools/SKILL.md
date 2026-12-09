@@ -29,9 +29,10 @@ description: Confluence 工具集：导入 Markdown、升级数学公式、转�
 | Markdown 单页、树导入或 `--resume` | `references/md-import-workflow.md` + `references/md-import-splitting-rules.md` |
 | Markdown 导入且最终 `preflight_review=true` | `references/md-import-workflow.md` + `references/md-import-preflight-rules.md` |
 | 任意 Markdown 导入、公式升级/确认或公式兼容逻辑维护 | 对应主流程全部 + `references/math-compatibility-rules.md`（不受预审开关影响） |
-| 数学公式升级或 `math_upgrade --confirm` | `references/math-upgrade-workflow.md` |
+| 数学公式升级、`math_upgrade --confirm` 或已发布页面公式报错复查/定点修复 | `references/math-upgrade-workflow.md` + `references/math-compatibility-rules.md` |
 | 目录宏转换或 `toc_upgrade --confirm` | `references/toc-upgrade-workflow.md` |
 | Markdown 导出 | `references/md-export-workflow.md` |
+| 批量新增、既有页面树局部更新、导航/排序调整或带发布记录的再次导入 | `references/page-tree-update-workflow.md`（完整读取） |
 | 修改 `SKILL.md`、`references/`、`scripts/` 或配置模板 | `../SKILL_MODIFICATION_STANDARD.md` + `references/maintenance-rules.md` |
 | 修改 `scripts/*.py` | 上一行全部 + `references/script-development-rules.md` |
 | 排查并修复 bug | 维护规则 + `KNOWN_ISSUES.md`；涉及脚本时再读脚本开发规则 |
@@ -115,16 +116,15 @@ scripts/math_compat.py
 - 最终审核对象与上传对象必须一致；远端写入前哈希变化时停止，日志只保存报告而不保存候选 Markdown。
 - 导入后复盘审核项：通用修复按维护流程固化到脚本并补测试；个例先询问是否记入问题库。
 - 页面、附件或树节点任一失败，整体命令返回非零。
+- 树计划绑定源正文哈希，写后回读通过才完成；再次导入核对发布记录，专用转换先审核，缺少基线或新建状态不明时不得自动续写。
 - 本地图片附件默认显示宽度由 `import_config.image_width` 控制（默认 750 px，0 关闭）；
   原图宽度严格小于 `image_small_width_threshold`（默认 200 px，0 关闭例外）时按原宽显示。
   源文档已指定尺寸时优先保留。仅影响后续导入的显示尺寸，不改原图或自动回溯已有页面。
 - 导入生成的代码宏按 `import_config.code_collapse_threshold`（默认 10）控制折叠：
   实际代码行数大于阈值时折叠，否则展开；计数规则见配置指南。不自动修改已有页面。
-- Markdown 行内代码使用 `import_config.inline_code_font`。默认 `body` 继承正文比例字体，
-  `monospace` 使用站点的等宽字体。两种模式均保留行内代码标记。
-- 预审与导入共用 Markdown 围栏和行内代码的边界。代码示例中的图片、公式和标签按原文保留。
-- 普通代码围栏保留语言与源码。Mermaid 围栏逐块写入 weweave 的 Mermaid Diagram 宏（`mermaiddiagram`），在页面内编辑源码。
-  写入前核对站点预览，发布后回读宏正文、数量、顺序及插件收到的源码。预览失败时停止该页写入并报告。
+- Markdown 行内代码保留代码标记。`import_config.inline_code_font` 默认为 `body`，继承正文比例字体，也可设为 `monospace` 使用站点等宽字体。
+- 预审与导入共用 Markdown 围栏和行内代码的边界。普通代码围栏保留语言与源码，示例中的图片、公式和标签均按原文保留。
+- Mermaid 围栏逐块写入 weweave 的 Mermaid Diagram 宏（`mermaiddiagram`），源码可在页面内编辑。站点预览失败时停止该页写入并报告，发布后核对宏正文、数量、顺序及插件收到的源码。
 - 公式兼容由共享模块处理，合法源 Markdown 保持不变；格式与兼容检查分别报告。
   特殊矩阵等需人工复核，预审关闭时也不能绕过转换阶段的兼容门禁。
 - 脚注必须保留引用和完整正文；预审检查源定义及转换结果，失败时阻断上传。
@@ -145,6 +145,7 @@ scripts/math_compat.py
 - `--confirm` 重新拉取页面，源版本或正文 SHA256 变化时拒绝提交旧结果，不提供强制绕过。
 - `left` 插入或替换唯一 alignment；`center` 删除已有 alignment。
 - 已有原生数学宏也检查兼容性；`--confirm` 复查候选。已知规则通过不等于实际渲染通过。
+- 已发布页面按数学工作流核实报错与授权范围；渲染验证须逐页冷启动、独立解析公式，逐页验证候选、提交并回读。
 
 ### 目录宏双向转换
 
@@ -185,6 +186,7 @@ scripts/math_compat.py
 
 - **范围不猜测**：用户指定页面、父级、空间或目录时按原范围执行；存在多种解释时先确认。
 - **写入前验证**：配置、依赖、页面身份、版本和转换结果必须先通过对应门禁。
+- **写后核实**：立即回读版本、父级及正文；响应不明先核实提交状态，不盲目重复写入。
 - **批量不误报**：允许保留部分成功结果，但任一未处理失败都使整体命令返回非零。
 - **并发不覆盖**：除导入的显式 `--force` 单次重试外，不用旧内容覆盖新页面。
 - **凭据不泄漏**：真实 Token 只存在于被忽略的 `scripts/config.py` 或环境变量；不打印、不复制到模板或日志。

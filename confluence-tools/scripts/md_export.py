@@ -27,6 +27,8 @@ import json
 import argparse
 import secrets
 import datetime
+import hashlib
+from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl, urlencode, unquote
 
 from dependency_check import require_dependencies
 require_dependencies()
@@ -42,7 +44,8 @@ from bs4 import BeautifulSoup
 import markdownify
 
 from common import (SKILL_ROOT, load_config, request_with_retry,
-                    collect_space_pages, collect_paginated_results, fetch_page)
+                    collect_space_pages, collect_paginated_results, fetch_page,
+                    resolve_attachment_owner)
 from debug_utils import cleanup_debug
 
 
@@ -81,8 +84,13 @@ class ConfluenceExporter:
         self._token = secrets.token_hex(4)
         # CDATA 内容缓存（html.parser 不解析 CDATA，先替换为占位符）
         self._cdata = []
+        self._link_labels = {}
         # 附件列表缓存（每页拉一次）
         self._attachments_cache = {}
+        self._views = {}
+        self._page_spaces = {}
+        self.unresolved_links = []
+        self.attachment_checks = []
         # 统计
         self.stats = {'pages': 0, 'images': 0, 'failed_images': 0,
                       'skipped_macros': set(),
@@ -105,7 +113,8 @@ class ConfluenceExporter:
 
     def fetch_page(self, page_id):
         """拉取页面详情（委托 common.fetch_page，429/5xx 已内置重试）"""
-        return fetch_page(self.session, self.base_url, page_id)
+        return fetch_page(self.session, self.base_url, page_id,
+                          expand='body.storage,body.view,version,space,ancestors')
 
     def get_child_pages(self, page_id):
         """拉取直接子页面，返回 [(id, title), ...]"""
@@ -136,6 +145,11 @@ class ConfluenceExporter:
             print(f"  ⚠️ 附件无下载链接: {attachment.get('title')}")
             return None
         url = dl if dl.startswith('http') else self.base_url + dl
+        parts = urlsplit(url)
+        query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                 if key != 'download']
+        url = urlunsplit(parts._replace(query=urlencode(query + [('download', 'true')])))
+        temporary = None
         try:
             resp = request_with_retry(self.session, 'GET', url, stream=True,
                                       timeout=60, retry_on=(429, 500, 502, 503, 504))
@@ -146,14 +160,32 @@ class ConfluenceExporter:
                 destination.relative_to(assets_root)
             except ValueError:
                 raise ValueError(f'附件路径越界: {filename}')
-            with open(destination, 'wb') as f:
+            digest, size = hashlib.sha256(), 0
+            temporary = destination.with_name(destination.name + '.' + secrets.token_hex(4) + '.part')
+            with open(temporary, 'wb') as f:
                 for chunk in resp.iter_content(chunk_size=8192):
                     if chunk:
                         f.write(chunk)
+                        digest.update(chunk)
+                        size += len(chunk)
+            expected_size = attachment.get('extensions', {}).get('fileSize')
+            if expected_size is not None and int(expected_size) != size:
+                raise ValueError('附件下载字节数与原件元数据不一致')
+            temporary.replace(destination)
+            self.attachment_checks.append({
+                'page_id': attachment.get('_owner_page_id'),
+                'attachment_id': str(attachment['id']), 'filename': attachment['title'],
+                'version': attachment.get('version', {}).get('number'),
+                'size': size, 'sha256': digest.hexdigest(), 'path': str(destination),
+                'verification': 'downloaded_original',
+            })
             return filename
         except Exception as e:
             print(f"  ⚠️ 附件下载失败 {filename}: {e}")
             return None
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
 
     # ── 2. storage XHTML → Markdown ──
 
@@ -277,23 +309,61 @@ class ConfluenceExporter:
             if not pre.get_text(strip=True):
                 pre.decompose()
 
-    def _convert_links(self, soup):
+    def _rendered_anchor(self, rendered, text, page_id, target_id, anchor):
+        """Use an unambiguous rendered native link and verify the target HTML ID."""
+        candidates = set()
+        for node in rendered.find_all('a', href=True):
+            if node.get_text().strip() != text:
+                continue
+            href = node['href']
+            parts = urlsplit(href)
+            if parts.netloc and parts.netloc != urlsplit(self.base_url).netloc:
+                continue
+            if not parts.fragment:
+                continue
+            resource = (node.get('data-linked-resource-id')
+                        or dict(parse_qsl(parts.query)).get('pageId')
+                        or (str(page_id) if href.startswith('#') else None))
+            if target_id is not None and resource != str(target_id):
+                continue
+            fragment = unquote(parts.fragment)
+            if fragment != anchor and not fragment.endswith('-' + anchor):
+                continue
+            if resource:
+                candidates.add((str(resource), href, fragment))
+        if len(candidates) != 1:
+            return ''
+        resource, href, fragment = candidates.pop()
+        if resource not in self._views:
+            target = self.fetch_page(resource)
+            self._views[resource] = target['raw']['body']['view']['value']
+        target = BeautifulSoup(self._views[resource], 'html.parser')
+        if target.find(id=fragment) is None and target.find('a', attrs={'name': fragment}) is None:
+            return ''
+        if href.startswith('#'):
+            href = f'/pages/viewpage.action?pageId={resource}' + href
+        return urljoin(self.base_url + '/', href)
+
+    def _convert_links(self, soup, rendered_html='', page_id=None):
         """ac:link（内链/外链/附件/用户链接）→ <a> 标签，由 markdownify 转 markdown 链接
 
         ri:url → 外链；ri:page / ri:child-page → 有 content-id 时生成页面 URL，
         仅有 content-title（无 id）则保留标题文本（无法构造可靠 URL）。
-        显示文本优先取 ac:link-body，缺失时用标题/URL 兜底。
+        纯文本 CDATA 不交给 HTML 解析；锚点使用已核实的渲染 URL。
         """
+        rendered = BeautifulSoup(rendered_html, 'html.parser')
         for link in soup.find_all('ac:link'):
-            body = link.find('ac:link-body')
-            text = body.get_text(strip=True) if body else ''
+            body = link.find(['ac:plain-text-link-body', 'ac:link-body'])
+            text = body.get_text().strip() if body else ''
+            for i, cdata in enumerate(self._cdata):
+                text = text.replace(self._placeholder('CDATA', i), cdata)
             href = ''
+            anchor = link.get('ac:anchor', '')
             ri = link.find(['ri:page', 'ri:child-page', 'ri:url',
                             'ri:attachment', 'ri:user'])
             if ri is None:
-                link.decompose()
-                continue
-            if ri.name == 'ri:url':
+                text = text or anchor
+            elif ri.name == 'ri:url':
                 href = ri.get('ri:value', '')
                 if not text:
                     text = href
@@ -310,11 +380,29 @@ class ConfluenceExporter:
             else:  # ri:user
                 if not text:
                     text = ri.get('ri:userkey', '用户')
+            if anchor:
+                target_id = (ri.get('ri:content-id') if ri is not None
+                             and ri.name in ('ri:page', 'ri:child-page') else
+                             (page_id if ri is None else None))
+                try:
+                    href = self._rendered_anchor(rendered, text, page_id, target_id, anchor)
+                except Exception:
+                    href = ''
+                if not href:
+                    self.unresolved_links.append({'page_id': str(page_id),
+                                                  'text': text, 'anchor': anchor})
+                    # Keep the label and the unresolved locator visible in the artifact.
+                    text += f' [未解析锚点: {anchor}]'
             if not text:
                 link.decompose()
                 continue
             a = soup.new_tag('a', href=href) if href else soup.new_tag('span')
-            a.string = text
+            # markdownify can emit literal <T> or an unescaped closing bracket
+            # inside link labels. Restore an explicitly escaped label afterwards.
+            label_key = self._placeholder('LINKTEXT', len(self._link_labels))
+            self._link_labels[label_key] = re.sub(
+                r'([\\`*_\[\]$~])', r'\\\1', html.escape(text, quote=False))
+            a.string = label_key
             link.replace_with(a)
 
         # ri:url may also appear directly inside an unknown macro body.
@@ -345,7 +433,7 @@ class ConfluenceExporter:
         """
         title = page_dir.name.split('_', 1)[1] if '_' in page_dir.name else page_dir.name
         assets_dir = page_dir / f"{title}.assets"
-        by_name = None
+        by_owner = {}
         for image in soup.find_all('ac:image'):
             ri = image.find('ri:attachment')
             ri_url = image.find('ri:url')
@@ -366,13 +454,20 @@ class ConfluenceExporter:
                 continue
             filename = ri.get('ri:filename', '')
             alt = alt or filename or '图片'
-            if by_name is None:
-                attachments = self.fetch_attachments(page_id)
-                by_name = {a.get('title'): a for a in attachments}
-            att = by_name.get(filename)
+            owner = ri.find('ri:page')
+            owner_id = resolve_attachment_owner(
+                self.session, self.base_url, page_id,
+                self._page_spaces.get(str(page_id), self.space_key),
+                owner.attrs if owner is not None else None)
+            if owner_id not in by_owner:
+                by_owner[owner_id] = self.fetch_attachments(owner_id)
+            matches = [a for a in by_owner[owner_id] if a.get('title') == filename]
+            if len(matches) > 1:
+                raise ValueError(f'附件同名结果不唯一: {owner_id}/{filename}')
+            att = matches[0] if matches else None
             if att:
                 assets_dir.mkdir(parents=True, exist_ok=True)
-                saved = self._download_attachment(att, assets_dir)
+                saved = self._download_attachment(dict(att, _owner_page_id=owner_id), assets_dir)
                 if saved:
                     img = soup.new_tag('img', src=f'./{assets_dir.name}/{saved}', alt=alt)
                     image.replace_with(img)
@@ -500,15 +595,17 @@ class ConfluenceExporter:
                             txt.replace_with(txt.replace('|', r'\|'))
         return tables
 
-    def _convert_storage_to_markdown(self, storage_html, page_dir, page_id):
+    def _convert_storage_to_markdown(self, storage_html, page_dir, page_id, rendered_html=''):
         """storage XHTML → Typora 兼容 Markdown（含图片下载与引用改写）"""
         html_content = self._protect_cdata(storage_html)
+        self._link_labels = {}
         soup = BeautifulSoup(html_content, 'html.parser')
 
         self._drop_empty_pres(soup)
         math_blocks, math_inlines, codes, unknowns = self._convert_macros(soup)
         self._convert_images(soup, page_id, page_dir)
-        self._convert_links(soup)
+        self._views[str(page_id)] = rendered_html
+        self._convert_links(soup, rendered_html, page_id)
         tables = self._protect_complex_tables(soup, page_id)
 
         md = markdownify.MarkdownConverter(
@@ -519,6 +616,8 @@ class ConfluenceExporter:
         # 先整理结构空行。此时公式/代码/表格等载荷仍是单行占位符，
         # 因而不会压缩代码或公式载荷内部的空行。
         text = re.sub(r'\n{3,}', '\n\n', text)
+        for placeholder, label in self._link_labels.items():
+            text = text.replace(placeholder, label)
 
         # 还原占位符（公式/代码/未知宏注释/HTML 表格 原样输出，避免被 markdownify 转义）
         # 注意顺序：HTML 表格先还原（其内部可能含 CODE/MI/MB 等占位符），
@@ -584,6 +683,8 @@ class ConfluenceExporter:
             pid: (f'{pid}_{title}' if pid in use_page_id else title)
             for pid, title in entries
         }
+        if len({name.casefold() for name in plans.values()}) != len(plans):
+            raise ValueError('页面目录添加 ID 前缀后仍重名；请先消歧，未写入这些页面')
 
         recorded = set()
         for group in by_title.values():
@@ -643,12 +744,15 @@ class ConfluenceExporter:
         _visited.add(page_id)
         parent = Path(parent_path) if parent_path else self.output_dir
         page = self.fetch_page(page_id)
+        self._page_spaces[page_id] = page['space_key']
         self._save_storage_debug(page)
         title = self._sanitize_filename(page['title'])
         page_dir = parent / (directory_name or title)
         page_dir.mkdir(parents=True, exist_ok=True)
 
-        md_text = self._convert_storage_to_markdown(page['storage'], page_dir, page_id)
+        md_text = self._convert_storage_to_markdown(
+            page['storage'], page_dir, page_id,
+            rendered_html=page.get('raw', {}).get('body', {}).get('view', {}).get('value', ''))
         md_path = page_dir / f"{title}.md"
         md_path.write_text(self._front_matter(page) + md_text, encoding='utf-8')
         self.stats['pages'] += 1
@@ -685,9 +789,22 @@ class ConfluenceExporter:
             except Exception as e:
                 print(f"❌ 页面 {pid} 导出失败: {e}")
                 self.failed_pages.append((str(pid), str(e)))
-        return not self.failed_pages and self.stats['failed_images'] == 0
+        return (not self.failed_pages and not self.unresolved_links
+                and self.stats['failed_images'] == 0)
 
     def _print_summary(self):
+        if self.unresolved_links:
+            print(f'❌ 未解析锚点: {len(self.unresolved_links)}（原链接文字和定位信息已保留）')
+        if self.attachment_checks or self.unresolved_links:
+            report = {'attachments': self.attachment_checks,
+                      'unresolved_links': self.unresolved_links}
+            folder = Path(self.debug_dir) / datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            folder.mkdir(parents=True, exist_ok=True)
+            report_path = folder / 'export_verification.json'
+            report_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + '\n',
+                encoding='utf-8', newline='\n')
+            print(f'核验记录: {report_path}')
         line = (f"📊 导出结果: {self.stats['pages']} 页, 下载图片 {self.stats['images']} 张"
                 + (f", 图片失败 {self.stats['failed_images']} 张（md 中已保留注释）"
                    if self.stats['failed_images'] else ""))
@@ -753,6 +870,7 @@ def main(argv=None):
             if page_id:
                 exporter.export_page(page_id)
                 ok = (not exporter.failed_pages
+                      and not exporter.unresolved_links
                       and exporter.stats['failed_images'] == 0)
             else:
                 ok = exporter.export_space()
