@@ -13,13 +13,75 @@ PROFILE = 'confluence-mathjax-2.7.9'
 _TOKEN = re.compile(r'\\(?:[A-Za-z]+|[\s\S])|%[^\n]*(?:\n|$)')
 _EXTENSIONS = {
     'AMSmath': frozenset('lVert rVert lvert rvert boxed substack xrightarrow '
-                         'mathring dddot ddddot binom operatorname'.split()),
-    'AMSsymbols': frozenset('leqslant geqslant triangleq square varnothing'.split()),
-    'mediawiki-texvc': frozenset(('oiint', 'vline')),
-    'cancel': frozenset(('cancel',)),
+                         'mathring dddot ddddot binom operatorname tfrac cfrac '
+                         'genfrac tbinom dbinom xleftarrow iiiint idotsint '
+                         'sideset injlim projlim varliminf varlimsup varinjlim '
+                         'varprojlim nobreakspace negmedspace negthickspace'.split()),
+    'AMSsymbols': frozenset('Bbbk Box Bumpeq Cap Cup Diamond Doteq Finv Game Join '
+                            'Lleftarrow Lsh Rrightarrow Rsh Subset Supset Vdash '
+                            'Vvdash approxeq backepsilon backprime backsim '
+                            'backsimeq barwedge because beth between bigstar '
+                            'blacklozenge blacksquare blacktriangle '
+                            'blacktriangledown blacktriangleleft '
+                            'blacktriangleright boxdot boxminus boxplus boxtimes '
+                            'bumpeq centerdot checkmark circeq circlearrowleft '
+                            'circlearrowright circledR circledS circledast '
+                            'circledcirc circleddash complement curlyeqprec '
+                            'curlyeqsucc curlyvee curlywedge curvearrowleft '
+                            'curvearrowright daleth dashleftarrow dashrightarrow '
+                            'diagdown diagup digamma divideontimes doteqdot '
+                            'dotplus doublebarwedge doublecap doublecup '
+                            'downdownarrows downharpoonleft downharpoonright '
+                            'eqcirc eqsim eqslantgtr eqslantless eth '
+                            'fallingdotseq geqq geqslant ggg gggtr gimel gnapprox '
+                            'gneq gneqq gnsim gtrapprox gtrdot gtreqless '
+                            'gtreqqless gtrless gtrsim gvertneqq hslash impliedby '
+                            'implies intercal leadsto leftarrowtail '
+                            'leftleftarrows leftrightarrows leftrightharpoons '
+                            'leftrightsquigarrow leftthreetimes leqq leqslant '
+                            'lessapprox lessdot lesseqgtr lesseqqgtr lessgtr '
+                            'lesssim lhd llcorner lll llless lnapprox lneq lneqq '
+                            'lnsim looparrowleft looparrowright lozenge lrcorner '
+                            'ltimes lvertneqq maltese measuredangle mho multimap '
+                            'nLeftarrow nLeftrightarrow nRightarrow nVDash nVdash '
+                            'ncong nexists ngeq ngeqq ngeqslant ngtr nleftarrow '
+                            'nleftrightarrow nleq nleqq nleqslant nless nmid '
+                            'nparallel nprec npreceq nrightarrow nshortmid '
+                            'nshortparallel nsim nsubseteq nsubseteqq nsucc '
+                            'nsucceq nsupseteq nsupseteqq ntriangleleft '
+                            'ntrianglelefteq ntriangleright ntrianglerighteq '
+                            'nvDash nvdash pitchfork precapprox preccurlyeq '
+                            'precnapprox precneqq precnsim precsim restriction '
+                            'rhd rightarrowtail rightleftarrows rightrightarrows '
+                            'rightsquigarrow rightthreetimes risingdotseq rtimes '
+                            'shortmid shortparallel smallfrown smallsetminus '
+                            'smallsmile sphericalangle sqsubset sqsupset square '
+                            'subseteqq subsetneq subsetneqq succapprox '
+                            'succcurlyeq succnapprox succneqq succnsim succsim '
+                            'supseteqq supsetneq supsetneqq therefore thickapprox '
+                            'thicksim triangledown trianglelefteq triangleq '
+                            'trianglerighteq twoheadleftarrow twoheadrightarrow '
+                            'ulcorner unlhd unrhd upharpoonleft upharpoonright '
+                            'upuparrows urcorner vDash varDelta varGamma '
+                            'varLambda varOmega varPhi varPi varPsi varSigma '
+                            'varTheta varUpsilon varXi varkappa varnothing '
+                            'varpropto varsubsetneq varsubsetneqq varsupsetneq '
+                            'varsupsetneqq vartriangle vartriangleleft '
+                            'vartriangleright veebar yen'.split()),
+    'mediawiki-texvc': frozenset('oiint vline'.split()),
+    'cancel': frozenset('cancel bcancel xcancel cancelto'.split()),
+    'extpfeil': frozenset('xtwoheadrightarrow xtwoheadleftarrow xmapsto '
+                          'xlongequal xtofrom'.split()),
+    'enclose': frozenset('enclose'.split()),
+    'AMScd': frozenset('minCDarrowwidth minCDarrowheight'.split()),
+}
+_EXTENSION_ENVIRONMENTS = {
+    'AMSmath': frozenset(('{smallmatrix}', '{subarray}')),
+    'AMScd': frozenset(('{CD}',)),
 }
 _CUSTOM = frozenset(('def', 'gdef', 'edef', 'xdef', 'let', 'newcommand',
-                     'renewcommand', 'providecommand', 'DeclareMathOperator'))
+                     'renewcommand', 'providecommand', 'DeclareMathOperator',
+                     'newenvironment', 'renewenvironment'))
 _TAG = re.compile(
     r'<!\[CDATA\[.*?\]\]>|<!--.*?-->|'
     r'</?[\w:-]+\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', re.DOTALL)
@@ -105,6 +167,22 @@ def _matrix_brace(tex, cursor, end):
     raise ValueError('左大括号内的矩阵环境未闭合')
 
 
+def _array_columns(tex, cursor, end):
+    """Locate array's column argument after its optional vertical alignment."""
+    cursor = _skip_space(tex, cursor, end)
+    if cursor < end and tex[cursor] == '[':
+        cursor += 1
+        while True:
+            cursor = _skip_space(tex, cursor, end)
+            if cursor == end:
+                raise ValueError('array 的可选对齐参数未闭合')
+            if tex[cursor] == ']':
+                cursor += 1
+                break
+            _, cursor = _argument(tex, cursor, end)
+    return _argument(tex, cursor, end)
+
+
 def assess_formula(tex):
     """Return a candidate and located known-rule diagnostics; never write files.
 
@@ -120,12 +198,43 @@ def assess_formula(tex):
     def changed(rule_id, offset, message):
         changes.append({'rule_id': rule_id, 'offset': offset, 'message': message})
 
+    original_requires = {}
     for token in _commands(tex):
         name = token.group()[1:]
-        if name in ('multicolumn', 'cline'):
+        if name in ('multicolumn', 'cline', 'multirow'):
             issue(token.start(), '\\' + name + ' 涉及矩阵结构，需人工复核，不能全局替换')
+        elif name in ('underbracket', 'mathbbm'):
+            issue(token.start(), '\\' + name + ' 在目标渲染基线中不受支持，需人工复核')
+        elif name in ('documentclass', 'usepackage'):
+            issue(token.start(), '\\' + name + ' 属于完整 LaTeX 文档，不能在数学宏中加载文档或包')
         elif name in _CUSTOM:
-            issue(token.start(), '\\' + name + ' 含自定义宏，需人工确认命令语义')
+            issue(token.start(), '\\' + name + ' 含自定义宏或环境，需人工确认语义')
+        elif name == 'color':
+            try:
+                a, b = _argument(tex, token.end(), len(tex))
+                if tex[a] == '[':
+                    issue(token.start(), r'\color 含颜色模型参数，需按目标扩展核实作用域')
+                    continue
+                following = _skip_space(tex, b, len(tex))
+                command = _TOKEN.match(tex, following)
+                if command and command.group() in (r'\tilde', r'\dot', r'\hat', r'\text'):
+                    issue(token.start(), r'\color 后直接跟随取参命令，核心与 color 扩展语义不同；'
+                          '需核实颜色范围并显式分组，不自动加载扩展或改写')
+            except ValueError as exc:
+                issue(token.start(), str(exc) + r': \color')
+        elif name in ('require', 'begin'):
+            try:
+                a, b = _argument(tex, token.end(), len(tex))
+                if name == 'require':
+                    original_requires.setdefault(tex[a:b].strip('{}').strip(), token.start())
+                elif tex[a:b] == '{array}':
+                    a, b = _array_columns(tex, b, len(tex))
+                    columns = _TOKEN.sub(lambda m: '' if m.group().startswith('%') else ' ',
+                                         tex[a:b])
+                    if re.search(r'[p@*]', columns):
+                        issue(a, 'array 含 p{…}、@{…} 或 *{…}{…} 复杂列格式，可能静默丢失结构，需人工复核')
+            except ValueError as exc:
+                issue(token.start(), str(exc) + ': \\' + name)
 
     def rewrite(start, end):
         parts, cursor = [], start
@@ -189,23 +298,37 @@ def assess_formula(tex):
         return ''.join(parts) + tex[cursor:end]
 
     candidate = tex if issues else rewrite(0, len(tex))
-    present, commands = set(), set()
+    present, first_uses = {}, {}
     for token in _commands(candidate):
         name = token.group()[1:]
-        commands.add(name)
+        for ext, names in _EXTENSIONS.items():
+            if name in names or name == 'vline' and ext == 'AMSmath':
+                first_uses.setdefault(ext, token.start())
         if name == 'require':
             try:
                 a, b = _argument(candidate, token.end(), len(candidate))
-                present.add(candidate[a:b].strip('{}').strip())
+                present.setdefault(candidate[a:b].strip('{}').strip(), token.start())
             except ValueError:
-                issue(token.start(), r'\require 的扩展名参数无效')
-    required = [ext for ext, names in _EXTENSIONS.items() if names & commands]
-    if 'vline' in commands and 'AMSmath' not in required:
-        required.insert(0, 'AMSmath')
+                pass  # Already diagnosed against the original formula.
+        elif name == 'begin':
+            try:
+                a, b = _argument(candidate, token.end(), len(candidate))
+                for ext, environments in _EXTENSION_ENVIRONMENTS.items():
+                    if candidate[a:b] in environments:
+                        first_uses.setdefault(ext, token.start())
+            except ValueError:
+                pass
+    required = [ext for ext in _EXTENSIONS if ext in first_uses]
+    for ext in required:
+        if ext in present and present[ext] > first_uses[ext]:
+            issue(original_requires[ext], ext + ' 的扩展声明晚于首次使用，需人工确认加载顺序')
     missing = [ext for ext in required if ext not in present]
-    if missing:
+    if missing and not issues:
         candidate = ''.join(r'\require{' + ext + '} ' for ext in missing) + candidate
-        changed('MATH_COMPAT_REQUIRE', 0, '显式加载扩展: ' + ', '.join(missing))
+        message = '显式加载扩展: ' + ', '.join(missing)
+        if 'mediawiki-texvc' in missing:
+            message += '；mediawiki-texvc 依赖目标预载或 Safe 允许加载，声明不代表渲染通过'
+        changed('MATH_COMPAT_REQUIRE', 0, message)
     return {'profile': PROFILE, 'text': tex if issues else candidate,
             'changes': [] if issues else changes, 'issues': issues,
             'renderer_validation': 'not_run'}

@@ -546,12 +546,26 @@ class TestMdImport(unittest.TestCase):
         # 测试不写真实调试文件
         self.debug_patcher = patch.object(self.importer, '_save_debug_file')
         self.debug_patcher.start()
+        # Routing/conversion cases below mock the writes themselves. Persistence
+        # and real write/readback interaction are covered by TestVerifiedImport.
+        self.publication_patcher = patch(
+            'md_import.MarkdownImporter._record_deployment', autospec=True,
+            side_effect=lambda importer, pid, _path: importer._deployments.setdefault(
+                str(pid), {'attachments': []}))
+        self.publication_patcher.start()
 
     def tearDown(self):
+        self.publication_patcher.stop()
         self.debug_patcher.stop()
         self.load_patcher.stop()
         self.skill_root_patcher.stop()
         self.tmp.cleanup()
+
+    def _page_snapshot(self, importer, page_id):
+        record = next(r for r in importer._page_records if str(r['id']) == str(page_id))
+        return {'page_id': str(page_id), 'title': record['title'],
+                'version': record['version'], 'parent_id': record['parent_id'],
+                'space_key': importer.space_key, 'storage': '<p>user content</p>'}
 
     def test_footnote_text_and_repeated_references_survive_conversion(self):
         content = ('正文[^note]，再次引用[^note]。\n\n'
@@ -983,15 +997,30 @@ class TestMdImport(unittest.TestCase):
         storage = self.importer._convert_md_to_storage(source)
         self.importer._prepared_storage[str(path.resolve())] = storage
         plan = {'title': 'tree', 'status': 'new', 'md_path': str(path),
+                'source_md_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                 'parent_title': None, 'page_id': None, 'version': None, 'children': []}
         macro = Diagram('既有图', 1, 15).macro('42', 0)
         html_view = '<span class="gliffy-container" data-ceoid="42" data-filename="既有图"><img class="gliffy-image" src="/img"></span>'
-        current = {'title': 'tree', 'version': 1, 'storage': storage,
+        current = {'page_id': '42', 'space_key': 'TEST', 'parent_id': None,
+                   'title': 'tree', 'version': 1, 'storage': storage,
                    'raw': {'body': {'view': {'value': html_view}}}}
-        def update(_pid, _title, body, version):
+        def remember():
+            self.importer._verified_pages['42'] = current.copy()
+            self.importer._deployments['42'] = {
+                'remote': test_regressions.common.page_revision(current), 'attachments': []}
+            self.importer._last_write = {
+                'state': 'verified', **test_regressions.common.page_revision(current)}
+        def create_page(*_args):
+            remember()
+            return '42', 1
+        def update(_pid, _title, body, version, **_kwargs):
+            if test_regressions.common.storage_equivalent(body, current['storage'], 'TEST'):
+                remember()
+                return '42', version
             current.update(storage=body, version=version + 1)
+            remember()
             return '42', version + 1
-        with patch.object(self.importer, '_create_page', return_value=('42', 1)) as create, \
+        with patch.object(self.importer, '_create_page', side_effect=create_page) as create, \
                 patch('md_import.fetch_page', side_effect=lambda *args, **kwargs: current.copy()), \
                 patch('md_import.publish_diagrams', side_effect=[(storage, ['失败']), (macro, []), (macro, [])]), \
                 patch.object(self.importer, '_update_page', side_effect=update) as write:
@@ -1005,7 +1034,7 @@ class TestMdImport(unittest.TestCase):
             self.assertEqual(self.importer._execute_plan(plan)['status'], 'update')
             self.assertEqual(plan['version'], 2)
             create.assert_called_once()
-            write.assert_called_once()
+            self.assertEqual(write.call_count, 2)  # Changed body, then verified no-op.
 
     def test_gliffy_rejects_conflicting_name_and_foreign_origin(self):
         from gliffy_diagrams import DiagramError, GliffyPage
@@ -1488,16 +1517,19 @@ class TestMdImport(unittest.TestCase):
 
     def test_update_page_409_retries_once(self):
         self.importer.force = True
+        source = dict(test_regressions.page_fixture(6, title='T'), page_id='123')
+        latest = dict(source, version=7)
+        after = dict(source, version=8, storage='<p>x</p>')
         responses = [
             FakeResponse(409, text='version conflict'),
             FakeResponse(200, json_data={'id': '123', 'version': {'number': 8}}),
         ]
         with patch.object(self.importer.session, 'request', side_effect=responses) as req, \
-             patch.object(self.importer, '_fetch_latest_version', return_value=7) as fv:
+             patch('md_import.fetch_page', return_value=source), \
+             patch('common.fetch_page', side_effect=[source, latest, latest, after]):
             pid, ver = self.importer._update_page('123', 'T', '<p>x</p>', 6)
         self.assertEqual((pid, ver), ('123', 8))
         self.assertEqual(req.call_count, 2)
-        fv.assert_called_once_with('123')
         last_payload = req.call_args_list[1].kwargs['json']
         self.assertEqual(last_payload['version']['number'], 8)
 
@@ -1845,10 +1877,12 @@ class TestMdImport(unittest.TestCase):
             {'id': '10', 'title': 'Course', 'version': 3, 'parent_id': '77'}]
         node = {'name': 'Course', 'md_path': None, 'synthetic': True,
                 'children': []}
-        plan = importer._build_plan(node, target_parent_id='99')
-        self.assertEqual(plan['status'], 'keep')
-        with patch.object(importer, '_update_page') as update, \
+        with patch('md_import.fetch_page', side_effect=lambda _s, _b, pid:
+                   self._page_snapshot(importer, pid)), \
+             patch.object(importer, '_update_page') as update, \
              patch.object(importer, '_create_page') as create:
+            plan = importer._build_plan(node, target_parent_id='99')
+            self.assertEqual(plan['status'], 'keep')
             result = importer._execute_plan(plan)
         self.assertEqual(result['status'], 'keep')
         update.assert_not_called()
@@ -1860,18 +1894,21 @@ class TestMdImport(unittest.TestCase):
             {'id': '10', 'title': 'Course', 'version': 3, 'parent_id': '77'}]
         node = {'name': 'Course', 'md_path': None, 'synthetic': True,
                 'children': []}
-        plan = importer._build_plan(node, target_parent_id='99')
+        with patch('md_import.fetch_page', side_effect=lambda _s, _b, pid:
+                   self._page_snapshot(importer, pid)):
+            plan = importer._build_plan(node, target_parent_id='99')
         self.assertEqual(plan['status'], 'move')
         current = {
             'page_id': '10', 'title': 'Course', 'version': 3,
             'space_key': 'TEST', 'storage': '<p>user content</p>',
+            'parent_id': '77',
         }
         with patch('md_import.fetch_page', return_value=current), \
              patch.object(importer, '_update_page', return_value=('10', 4)) as update:
             result = importer._execute_plan(plan)
         self.assertEqual(result['status'], 'move')
         update.assert_called_once_with(
-            '10', 'Course', '<p>user content</p>', 3, ancestors='99')
+            '10', 'Course', '<p>user content</p>', 3, ancestors='99', source=plan['source'])
 
     def test_build_plan_statuses(self):
         importer = MarkdownImporter(space_key='TEST', fix_hierarchy='confirm')
@@ -1881,7 +1918,9 @@ class TestMdImport(unittest.TestCase):
             {'id': '11', 'title': 'Parent', 'version': 3, 'parent_id': None},
             {'id': '22', 'title': 'Child', 'version': 3, 'parent_id': '99'},
         ]
-        plan = importer._build_plan(node)
+        with patch('md_import.fetch_page', side_effect=lambda _s, _b, pid:
+                   self._page_snapshot(importer, pid)):
+            plan = importer._build_plan(node)
         self.assertEqual(plan['status'], 'update')                    # Parent 命中且在根
         self.assertEqual(plan['children'][0]['status'], 'move')        # Child 命中但父级不符
 
@@ -1912,7 +1951,9 @@ class TestMdImport(unittest.TestCase):
                 importer = MarkdownImporter(space_key='TEST', fix_hierarchy='off')
             importer._page_records = [
                 {'id': '11', 'title': root.name, 'version': 3, 'parent_id': '99'}]
-            with patch.object(importer, '_update_page', side_effect=lambda *a, **k: ('11', 4)) as up, \
+            with patch('md_import.fetch_page', side_effect=lambda _s, _b, pid:
+                       self._page_snapshot(importer, pid)), \
+                 patch.object(importer, '_update_page', side_effect=lambda *a, **k: ('11', 4)) as up, \
                  patch.object(importer, '_convert_md_links', side_effect=lambda h, p, pid: h):
                 importer.import_tree(td, yes=True)
             self.assertNotIn('ancestors', up.call_args.kwargs)   # off：不移动
@@ -1932,7 +1973,9 @@ class TestMdImport(unittest.TestCase):
                 {'id': '111', 'title': 'Parent', 'version': 3, 'parent_id': None},
                 {'id': '222', 'title': 'Child', 'version': 3, 'parent_id': '999'},
             ]
-            with patch.object(importer, '_update_page',
+            with patch('md_import.fetch_page', side_effect=lambda _s, _b, pid:
+                       self._page_snapshot(importer, pid)), \
+                 patch.object(importer, '_update_page',
                               side_effect=lambda *a, **k: (a[0], a[3] + 1)) as up, \
                  patch.object(importer, '_convert_md_links', side_effect=lambda h, p, pid: h):
                 importer.import_tree(str(parent_dir), yes=True)
@@ -1947,7 +1990,9 @@ class TestMdImport(unittest.TestCase):
                 importer = MarkdownImporter(space_key='TEST', fix_hierarchy='confirm')
             importer._page_records = [
                 {'id': '11', 'title': root.name, 'version': 3, 'parent_id': '99'}]
-            with patch.object(importer, '_update_page', side_effect=lambda *a, **k: ('11', 4)) as up, \
+            with patch('md_import.fetch_page', side_effect=lambda _s, _b, pid:
+                       self._page_snapshot(importer, pid)), \
+                 patch.object(importer, '_update_page', side_effect=lambda *a, **k: ('11', 4)) as up, \
                  patch.object(importer, '_convert_md_links', side_effect=lambda h, p, pid: h):
                 with patch('builtins.input', return_value='n') as inp:
                     importer.import_tree(td)
@@ -2641,6 +2686,7 @@ class TestMdExport(unittest.TestCase):
         exporter.default_page = '123'
         exporter.space_key = ''
         exporter.failed_pages = []
+        exporter.unresolved_links = []
         exporter.stats = {'failed_images': 0}
         exporter.__enter__.return_value = exporter
         exporter.__exit__.return_value = False
@@ -2653,6 +2699,7 @@ class TestMdExport(unittest.TestCase):
         exporter.default_page = '123'
         exporter.space_key = ''
         exporter.failed_pages = []
+        exporter.unresolved_links = []
         exporter.stats = {'failed_images': 0}
         exporter.__enter__.return_value = exporter
         exporter.__exit__.return_value = False
@@ -2981,6 +3028,82 @@ class TestMathCompatibilityIntegration(unittest.TestCase):
         self.addCleanup(self.importer.close)
         self.addCleanup(self.updater.close)
 
+    def test_color_argument_risk_blocks_all_shared_conversion_paths(self):
+        source = Path(self.tmp.name) / 'color.md'
+        content = br'${\color{blue}\tilde x}$'
+        source.write_bytes(content)
+        self.assertEqual(review_markdown(source, source.parent / 'review')['status'], REVIEW_BLOCKED)
+        with self.assertRaises(MathCompatibilityError):
+            self.importer._convert_md_to_storage(content.decode('utf-8'))
+        before = build_block_template('left').format(content=r'{\color{blue}\tilde x}')
+        after, stats = self.updater.convert_math(before)
+        self.assertFalse(self.updater.verify(before, after, stats)[0])
+        self.assertEqual(source.read_bytes(), content)
+
+    def test_expanded_dependencies_share_preflight_import_and_native_upgrade(self):
+        tex = r'a\geqq b'
+        environment = r'\begin{smallmatrix}a&b\\c&d\end{smallmatrix}'
+        content = ('$' + tex + '$\n\n$$\n' + environment + '\n$$\n').encode('utf-8')
+        source = Path(self.tmp.name) / 'extensions.md'
+        source.write_bytes(content)
+        review = review_markdown(source, source.parent / 'review')
+        self.assertEqual(review['status'], REVIEW_CLEAN)
+        self.assertEqual(review['candidate_bytes'], content)
+        self.assertTrue(review['report']['math_compatibility']['changes'])
+        storage = self.importer._convert_md_to_storage(content.decode('utf-8'))
+        self.assertIn(r'\require{AMSsymbols} ' + tex, storage)
+        self.assertIn('<![CDATA[' + r'\require{AMSmath} ' + environment + ']]>', storage)
+        self.assertTrue(validate_storage(review, storage, 'literal')[0])
+        self.assertEqual(source.read_bytes(), content)
+        before = build_block_template('left').format(content=environment)
+        after, stats = self.updater.convert_math(before)
+        self.assertIn(r'\require{AMSmath} ' + environment, after)
+        self.assertTrue(self.updater.verify(before, after, stats)[0])
+        self.assertEqual(self.updater.convert_math(after)[0], after)
+
+    def test_complex_columns_block_preflight_and_single_import(self):
+        source = Path(self.tmp.name) / 'columns.md'
+        content = br'$$\begin{array}[t]{p{2cm}r}a&b\end{array}$$'
+        source.write_bytes(content)
+        review = review_markdown(source, source.parent / 'review')
+        self.assertEqual(review['status'], REVIEW_BLOCKED)
+        self.assertEqual(source.read_bytes(), content)
+        self.importer.preflight_review = False
+        with patch.object(self.importer, '_find_page_by_title') as lookup, \
+             patch.object(self.importer, '_create_page') as create, \
+             patch.object(self.importer, '_update_page') as update:
+            self.assertFalse(self.importer.import_markdown(source))
+        lookup.assert_not_called()
+        create.assert_not_called()
+        update.assert_not_called()
+
+    def test_late_environment_declaration_blocks_tree_before_writes(self):
+        root = Path(self.tmp.name) / 'Book'
+        child = root / 'Child'
+        child.mkdir(parents=True)
+        (root / 'Book.md').write_bytes(br'$a\geqq b$')
+        (child / 'Child.md').write_bytes(
+            br'$$\begin{CD}A @>f>> B\end{CD}\require{AMScd}$$')
+        self.importer.tree_import = True
+        self.importer._page_records = []
+        with patch.object(self.importer, '_execute_plan') as execute:
+            self.assertFalse(self.importer.import_tree(root, yes=True))
+        execute.assert_not_called()
+
+    def test_new_review_rule_blocks_native_upgrade_and_confirmation(self):
+        before = build_block_template('left').format(content=r'\underbracket{a+b}')
+        page = {'page_id': '7', 'title': 'T', 'version': 4, 'storage': before}
+        with patch.object(self.updater, 'fetch_page', return_value=page), \
+             patch.object(self.updater, 'update_page') as update:
+            self.assertFalse(self.updater.process_single('7')[0])
+        update.assert_not_called()
+        after, stats = self.updater.convert_math(before)
+        folder = self.updater.save_debug(page, before, after, stats)
+        with patch.object(self.updater, 'fetch_page', return_value=page), \
+             patch.object(self.updater, 'update_page') as update:
+            self.assertFalse(self.updater.confirm_update(folder))
+        update.assert_not_called()
+
     def test_import_normalizes_formula_payload_without_changing_source(self):
         source = r'$\dfrac{1}{2}+\operatorname{rank}A$'
         storage = self.importer._convert_md_to_storage(source)
@@ -3165,6 +3288,205 @@ class TestMathCompatibilityIntegration(unittest.TestCase):
 
 
 class TestMathCompatibilityRules(unittest.TestCase):
+
+    def test_ams_symbol_dependencies_keep_distinct_inequality_glyphs(self):
+        for source in (r'a\geqq b', r'a\leqq b', r'a\lesssim b',
+                       r'\nexists x', r'a\ngeq b', r'\therefore x',
+                       r'\checkmark', r'\ulcorner x\urcorner', r'\Box+\Diamond'):
+            with self.subTest(source=source):
+                expected = r'\require{AMSsymbols} ' + source
+                result = assess_formula(source)
+                self.assertEqual(result['text'], expected)
+                self.assertFalse(result['issues'])
+                self.assertEqual(assess_formula(expected)['text'], expected)
+                self.assertFalse(assess_formula(expected)['changes'])
+        core = r'a\geq b+a\leq b+A\rightleftharpoons B'
+        self.assertEqual(assess_formula(core)['text'], core)
+
+    def test_added_extension_families_keep_formula_payload(self):
+        cases = (
+            ('AMSmath', r'\tfrac12+\cfrac{1}{x}+\genfrac{(}{)}{0pt}{}{n}{k}'),
+            ('AMSmath', r'\tbinom{n}{k}+\dbinom{n}{k}+A\xleftarrow[f]{g}B'),
+            ('AMSmath', r'\iiiint_V f+\idotsint_V g+\sideset{_1^2}{_3^4}\sum x'),
+            ('AMSmath', r'\injlim_n A+\projlim_n B+\varliminf_n x+\varlimsup_n y'),
+            ('AMSmath', r'\varinjlim_n A+\varprojlim_n B+a\nobreakspace b'
+                        r'+a\negmedspace b+a\negthickspace b'),
+            ('cancel', r'\bcancel{x}+\xcancel{y}+\cancelto{0}{z}'),
+            ('extpfeil', r'A\xtwoheadrightarrow{f}B\xtwoheadleftarrow{g}C'
+                         r'\xmapsto{h}D\xlongequal{k}E\xtofrom{m}F'),
+            ('enclose', r'\enclose{circle}{x}'),
+            ('AMScd', r'\minCDarrowwidth{3em}\minCDarrowheight{2em}'
+                      r'\begin{CD}A @>f>> B\end{CD}'),
+        )
+        for extension, source in cases:
+            with self.subTest(extension=extension, source=source):
+                expected = r'\require{' + extension + '} ' + source
+                result = assess_formula(source)
+                self.assertEqual(result['text'], expected)
+                self.assertFalse(result['issues'])
+                self.assertFalse(assess_formula(expected)['changes'])
+
+    def test_environment_dependencies_are_declared_once(self):
+        for extension, source in (
+                ('AMSmath', r'\begin{smallmatrix}a&b\\c&d\end{smallmatrix}'),
+                ('AMSmath', r'\sum_{\begin{subarray}{c}i\\j\end{subarray}}a_{ij}'),
+                ('AMScd', '\\begin % note\n{CD}A @>f>> B\\end{CD}')):
+            with self.subTest(source=source):
+                expected = r'\require{' + extension + '} ' + source
+                result = assess_formula(source)
+                self.assertEqual(result['text'], expected)
+                self.assertFalse(result['issues'])
+                self.assertEqual(assess_formula(expected)['text'], expected)
+        source = (r'\begin{smallmatrix}a\end{smallmatrix}'
+                  r'+\begin{subarray}{c}b\end{subarray}')
+        self.assertEqual(assess_formula(source)['text'].count(r'\require{AMSmath}'), 1)
+
+    def test_added_dependency_scan_preserves_comments_escapes_and_prefixes(self):
+        source = ('% \\geqq \\begin{CD}\n'
+                  + r'\\geqq+\geqqSuffix+\\begin{CD}'
+                  + r'+\begin{smallmatrixExtra}x\end{smallmatrixExtra}')
+        result = assess_formula(source)
+        self.assertEqual(result['text'], source)
+        self.assertFalse(result['issues'])
+        commented_declaration = '% \\require{AMSsymbols}\n' + r'a\geqq b'
+        self.assertEqual(assess_formula(commented_declaration)['text'],
+                         r'\require{AMSsymbols} ' + commented_declaration)
+
+    def test_late_declarations_block_and_report_original_offsets(self):
+        sources = (
+            r'\dfrac12+\geqq\require{AMSsymbols}',
+            r'\begin{smallmatrix}x\end{smallmatrix}\require{AMSmath}',
+            r'\begin{CD}A @>f>> B\end{CD}\require{AMScd}',
+            r'\vline\require{AMSmath}\require{mediawiki-texvc}',
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertTrue(result['issues'])
+                self.assertEqual(result['text'], source)
+                self.assertFalse(result['changes'])
+                for issue in result['issues']:
+                    self.assertTrue(source[issue['offset']:].startswith(r'\require'))
+                    self.assertIn('首次使用', issue['message'])
+        source = sources[0]
+        result = assess_formula(source)
+        self.assertTrue(result['issues'])
+        self.assertEqual(result['issues'][0]['offset'], source.index(r'\require'))
+
+    def test_leading_duplicate_and_nested_declarations_are_preserved(self):
+        for source in (
+                r'\require{AMSsymbols}a\geqq b\require{AMSsymbols}',
+                r'\require{{AMSsymbols}}a\geqq b',
+                '\\require % note\n{AMSsymbols}a\\geqq b',
+                r'\require{AMSmath}\begin{smallmatrix}x\end{smallmatrix}'):
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertEqual(result['text'], source)
+                self.assertFalse(result['issues'])
+                self.assertFalse(result['changes'])
+        source = r'\operatorname{rank}\require{AMSmath}\operatorname{a-b}'
+        expected = r'\mathop{\mathrm{rank}}\nolimits \require{AMSmath}\operatorname{a-b}'
+        result = assess_formula(source)
+        self.assertEqual(result['text'], expected)
+        self.assertFalse(result['issues'])
+
+    def test_complex_array_columns_block_without_partial_rewrites(self):
+        for alignment, columns in (('', 'p{2cm}c'), ('[t]', 'c@{+}r'),
+                                   ('[b]', '*{2}{lr}'), ('[c]', '@{}cc@{}'),
+                                   ('', '*2{c}'), ('[t]', 'c@x r'), ('', r'c@\,r')):
+            source = (r'\dfrac12+\begin{array}' + alignment + '{' + columns
+                      + r'}a&b\\c&d\end{array}')
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertTrue(result['issues'])
+                self.assertEqual(result['text'], source)
+                self.assertFalse(result['changes'])
+                self.assertEqual(result['issues'][0]['offset'],
+                                 source.index('{' + columns + '}'))
+
+    def test_simple_array_columns_keep_comments_and_optional_alignment(self):
+        for source in (
+                r'\begin{array}{c|r:l}a&b&c\end{array}',
+                r'\begin{array}[t]{lr}a&b\end{array}',
+                '\\begin % p{bad}\n{array} % @{}\n[b]{l% *{2}{c}\nr}a&b\\end{array}'):
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertEqual(result['text'], source)
+                self.assertFalse(result['issues'])
+        for source in (r'\begin{array}[t', r'\begin{array}{p{2cm}c'):
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertTrue(result['issues'])
+                self.assertEqual(result['text'], source)
+
+    def test_verified_unsupported_commands_and_custom_environments_need_review(self):
+        for command in (
+                r'\multirow{2}{*}{x}', r'\underbracket{a+b}', r'\mathbbm{R}',
+                r'\documentclass{article}', r'\usepackage{amsmath}',
+                r'\newenvironment{foo}{}{}', r'\renewenvironment{foo}{}{}'):
+            source = r'\dfrac12+' + command
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertTrue(result['issues'])
+                self.assertEqual(result['text'], source)
+                self.assertFalse(result['changes'])
+                self.assertEqual(result['issues'][0]['offset'], source.index(command))
+
+    def test_review_commands_in_comments_and_escaped_controls_are_ignored(self):
+        source = ('% \\multirow \\newenvironment \\begin{array}{p{2cm}}\n'
+                  + r'\\multirow+\multirowExtra+\\newenvironment'
+                  + r'+\\begin{array}{p{2cm}}')
+        result = assess_formula(source)
+        self.assertEqual(result['text'], source)
+        self.assertFalse(result['issues'])
+
+    def test_mediawiki_declaration_reports_condition_without_claiming_rendered(self):
+        for source in (r'\oiint_C f', r'a\vline b'):
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertIn(r'\require{mediawiki-texvc}', result['text'])
+                self.assertFalse(result['issues'])
+                message = ' '.join(c['message'] for c in result['changes'])
+                self.assertIn('预载', message)
+                self.assertIn('Safe', message)
+                self.assertEqual(result['renderer_validation'], 'not_run')
+                again = assess_formula(result['text'])
+                self.assertEqual(again['text'], result['text'])
+                self.assertFalse(again['changes'])
+                self.assertEqual(again['renderer_validation'], 'not_run')
+
+    def test_supported_autoload_plugin_aliases_and_color_are_not_rewritten(self):
+        for source in (r'\boldsymbol{x}+\verb|x_y|', r'\bm{x}+\qty(x)',
+                       r'\SI{12}{\metre}+\num{1e4}', r'x\coloneqq y',
+                       r'\color{red}{x}+y', r'\textcolor{blue}{x}'):
+            with self.subTest(source=source):
+                result = assess_formula(source)
+                self.assertEqual(result['text'], source)
+                self.assertFalse(result['changes'])
+                self.assertFalse(result['issues'])
+                self.assertEqual(result['renderer_validation'], 'not_run')
+
+    def test_new_dependency_storage_preserves_identity_and_xml_encoding(self):
+        tex = r'a\geqq b+&amp;+]]>'
+        encoded = html.escape(tex, quote=False)
+        cdata = '<![CDATA[' + tex.replace(']]>', ']]]]><![CDATA[>') + ']]>'
+        inline = ('<ac:structured-macro ac:name="mathinline" ac:macro-id="inline-id">'
+                  '<ac:parameter ac:name="body">' + encoded + '</ac:parameter>'
+                  '</ac:structured-macro>')
+        block = ('<ac:structured-macro ac:name="mathblock" ac:macro-id="block-id">'
+                 '<ac:parameter ac:name="alignment">left</ac:parameter>'
+                 '<ac:plain-text-body>' + cdata + '</ac:plain-text-body>'
+                 '</ac:structured-macro>')
+        prefix, suffix = '<p>Keep &amp; x</p><!-- ' + inline + ' -->', '<hr/>'
+        source = prefix + inline + block + suffix
+        expected = (prefix + inline.replace(encoded, r'\require{AMSsymbols} ' + encoded)
+                    + block.replace('<![CDATA[', '<![CDATA[' + r'\require{AMSsymbols} ', 1)
+                    + suffix)
+        fixed, report = normalize_math_storage(source)
+        self.assertEqual(fixed, expected)
+        self.assertEqual(report['changed_formulas'], 2)
+        self.assertTrue(report['passed'])
+        self.assertEqual(normalize_math_storage(fixed)[0], fixed)
 
     def test_rule_document_is_directly_routed_for_import_upgrade_and_maintenance(self):
         root = Path(__file__).resolve().parents[2]

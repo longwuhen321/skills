@@ -2,8 +2,9 @@
 
 ## 强制读取条件
 
-Markdown 单页、树导入、恢复上传、公式升级或 `--confirm` 前，以及维护公式兼容逻辑时，
-必须按 `SKILL.md` 直接路由完整读取本文件，不受 `preflight_review` 开关影响。
+Markdown 单页、树导入、恢复上传、公式升级、`--confirm` 或已发布页面公式报错复查与
+定点修复前，以及维护公式兼容逻辑时，必须按 `SKILL.md` 直接路由完整读取本文件，
+不受 `preflight_review` 开关影响。
 读取后在公开回执中列出本文件，并说明：“仅按已知规则转换数学宏正文，特殊结构先复核，
 源文件格式、目标公式兼容性和实际渲染分别记录。”
 
@@ -13,6 +14,8 @@ Markdown 单页、树导入、恢复上传、公式升级或 `--confirm` 前，�
 - [适用基线与职责](#适用基线与职责)
 - [自动处理范围](#自动处理范围)
 - [大括号矩阵的插件兼容](#大括号矩阵的插件兼容)
+- [扩展依赖声明](#扩展依赖声明)
+- [条件支持与环境差异](#条件支持与环境差异)
 - [人工复核与写入阻断](#人工复核与写入阻断)
 - [数据保护与审核记录](#数据保护与审核记录)
 - [验证层次](#验证层次)
@@ -21,6 +24,8 @@ Markdown 单页、树导入、恢复上传、公式升级或 `--confirm` 前，�
 
 - 规则基于 Confluence 9.2.1 Data Center 的数学宏及 MathJax 2.7.9；合法 LaTeX 在目标
   环境中仍可能因扩展未加载而报 `Undefined control sequence`，不能据此认定源文档写错。
+  插件 `com.tensixtwo.conf.latexmath` 5.1.16 默认预载部分扩展；默认配置清单不等于浏览器
+  本次已成功加载。页面同时引用多个 MathJax 版本时，须取得运行时证据才能判断是否冲突。
 - `scripts/math_compat.py` 是唯一规则实现；`md_preflight.py` 分析并报告，`md_import.py`
   在生成 storage 时应用，`math_upgrade.py` 同时处理新转换的公式和已有原生数学宏。
 - 不新增配置或 CLI 参数，不自动探测服务器、安装扩展或改服务器配置。`\require` 使用
@@ -54,24 +59,66 @@ Markdown 单页、树导入、恢复上传、公式升级或 `--confirm` 前，�
 - 只替换命中的定界符别名，不改成 `cases`，不调整对齐或重新组织矩阵；合法源
   Markdown 保持原文，预审仅报告兼容 changes，导入与升级在数学宏正文中应用。
 
-以下命令按需在当前公式前补唯一的 `\require{扩展名}`，已有声明保留，不重复添加：
+### 扩展依赖声明
 
-| 扩展 | 已纳入的命令 |
+按下表命令或 `\begin{环境名}` 识别依赖，在当前公式前补缺少的 `\require{扩展名}`。
+保留原命令与已有声明，不重复添加；精确命令集合只在 `scripts/math_compat.py` 维护。
+
+| 扩展 | 已纳入的命令或环境 |
 |---|---|
-| `AMSmath` | `lVert`、`rVert`、`lvert`、`rvert`、`boxed`、`substack`、`xrightarrow`、`mathring`、`dddot`、`ddddot`、`binom`，以及保留原写法的 `operatorname` |
-| `AMSsymbols` | `leqslant`、`geqslant`、`triangleq`、`square`、`varnothing` |
-| `mediawiki-texvc` | `oiint`、`vline`；`vline` 还需要 `AMSmath` |
-| `cancel` | `cancel` |
+| `AMSmath` | 分式、二项式、极限算子、多重积分、带标箭头、括号和重音等命令，例如 `tfrac cfrac genfrac tbinom dbinom xleftarrow iiiint idotsint sideset injlim projlim varliminf varlimsup varinjlim varprojlim nobreakspace negmedspace negthickspace`；环境 `smallmatrix`、`subarray` |
+| `AMSsymbols` | 244 个扩展专有命令，包括 `geqq leqq geqslant leqslant triangleq square varnothing`；已在核心定义的 `rightleftharpoons` 不额外声明 |
+| `cancel` | `cancel bcancel xcancel cancelto` |
+| `extpfeil` | `xtwoheadrightarrow xtwoheadleftarrow xmapsto xlongequal xtofrom` |
+| `enclose` | `enclose` |
+| `AMScd` | `minCDarrowwidth minCDarrowheight`；环境 `CD` |
+| `mediawiki-texvc` | 保留 `oiint`、`vline` 的声明转换；`vline` 还需要 `AMSmath`。依赖目标预载条件，见下节 |
 
 命令识别遵守完整控制序列边界，跳过 TeX 注释和转义反斜杠；不能用全局字符串替换处理
-公式。已有扩展声明不会被删除、去重或重排，也不把注释中的声明视为已加载。
+公式。已有扩展声明不会被删除、去重或重排，也不把注释中的声明视为已加载。所需扩展
+的首次声明晚于首次使用时进入人工复核，例如 `a\geqslant b\require{AMSsymbols}`；
+不能因声明存在于公式尾部而认定依赖已满足。
+
+核心自带或自动加载的 `boldsymbol`、`verb`、`unicode`、`bbox`、`mathchoice`、`tag` 及
+`align` 环境保持原有行为。当前 Safe 处理后 `\require{{AMSsymbols}}` 可用，不把嵌套
+花括号单独判为错误；扩展名使用表中规范大小写，不依据 Windows 加载结果推断其他系统。
+
+### 条件支持与环境差异
+
+- `mediawiki-texvc` 不在默认 Safe 的可动态加载清单中；仅追加 `\require` 不能保证
+  `oiint`、`vline` 等命令可用。插件默认预载时本次样例通过；保留现有声明转换并在相应
+  变更消息注明条件，静态结果仍为 `renderer_validation=not_run`。单独取得目标转换与
+  解析证据；不新增按外部证据条件放行或豁免的接口。
+- 默认 Safe 拒绝通过 `\require` 加载 `autoload-all`、`autobold`，不能用它们兜底加载
+  未知命令；按已验证的精确依赖处理，不调整服务器安全配置。
+- 不统一给 `\color` 补扩展：`\color{red}{x}+y` 在核心中仅将 x 设为红色，加载 color
+  后红色作用域可包含 x+y。新增颜色写法须核对作用域，解析无报错不足以确认语义等价。
+- 已复现的 `\color{blue}\tilde x`、`\color{blue}\dot{...}`、`\hat` 和 `\text`
+  直接跟随形式进入人工复核：核心按参数取值可能使后续命令缺参数，扩展则可能按声明着色。
+  诊断定位到 `\color`；不自动改写或加载 color。显式颜色模型参数也要求单独核实。
+  明确原作用域后，可在候选中写成 `{\color{blue}{\tilde x}}` 等显式分组，并分别在
+  未加载/已加载 color 的初态核对符号、结构和继承颜色。保留已支持的显式参数写法；
+  这项窄规则不表示所有其他颜色形式都已验证。
+- `bm`、`SI`、`si`、`num`、`qty`、`coloneqq`、`textnormal` 的已测样例依赖插件默认宏
+  或贡献扩展；不列入通用禁用表，也不把该配置下的成功推广到其他部署。
+- `mathtip`、`texttip`、`toggle` 加载 action 后可生成交互 MathML；本模块不自动补该
+  扩展，使用时需另行核实依赖并验收浏览器交互，不能只以解析成功交付。
 
 ## 人工复核与写入阻断
 
 - `\multicolumn`、`\cline` 涉及矩阵跨列和分隔线，报告 `MATH_COMPAT_REVIEW_REQUIRED`。
-  旧任务中某几个矩阵的修复方法不能推广为通用替换；必须逐项核对行列、元素和分隔关系。
+  当前插件的 `multicolumn` 样例虽可解析，却未产生 `columnspan` 且误消费参数；`cline`
+  样例解析失败。旧任务中个别矩阵的修复不能推广为通用替换，须核对行列、元素和分隔关系。
+- `array` 列格式中的 `p{…}`、`@{…}`、`*{…}{…}` 进入复核：已复现解析成功却忽略列宽、
+  列间内容或重复对齐；也检查 `*2{c}`、`@x`、`@\,` 等省略参数花括号的形式。
+  普通 `c/l/r` 和已验证的分隔线保持原有行为，不重组矩阵内容。
+- `\multirow`、`\underbracket`、`\mathbbm` 在当前核心与插件默认条件下的样例均未通过
+  解析，进入复核；这是目标基线限制，不表示它们是非法 LaTeX。
+- `\documentclass`、`\usepackage` 属于完整文档或宏包指令，转换预览样例中被移除；
+  数学宏中遇到它们须复核，不能用 `\usepackage` 代替 MathJax 扩展声明。
 - 上表之外的 `\wideparen` 参数、待转换命令缺参数，以及 `\def`、`\newcommand`、
-  `\renewcommand`、`\let`、`\DeclareMathOperator` 等自定义宏进入人工复核，不假定原命令语义。
+  `\renewcommand`、`\let`、`\DeclareMathOperator` 等自定义宏进入人工复核；
+  `\newenvironment`、`\renewenvironment` 虽受解析器支持，也须复核定义和作用域。
 - 同一公式存在未解决问题时，保持该公式原文，不应用一部分改动后宣称修复。
 - 预审开启时返回源文件路径、行列、规则 ID 和消息；格式本身仍可能是 `CLEAN`。
   修复只能进入已批准的修复副本，完成问题文件及最终对象复审后再上传。
@@ -100,16 +147,31 @@ Markdown 单页、树导入、恢复上传、公式升级或 `--confirm` 前，�
 1. **格式检查**：Markdown 定界符、花括号、环境及 XHTML 结构检查。
 2. **已知兼容检查**：本模块的规则匹配、候选检查和幂等验证；默认
    `renderer_validation=not_run`，不能改称“全部公式渲染通过”。
-3. **插件转换检查**：命中大括号矩阵风险结构时，对照原数学宏与 `body.view` 中
+3. **插件转换检查**：扩展依赖或结构兼容性需验证时，对照原数学宏与 `body.view` 中
    `script[data-latex-markup]` 的最终 TeX；候选可通过不保存页面的
    `POST /rest/api/contentbody/convert/view` 核对。检查定界符及环境作用域是否保留；
    数量相等只能用于筛查，不能据此判定任意 TeX 正确。API HTML 没有错误提示、storage
    一致或候选保存成功，均不能代替这一步。该结果与 `renderer_validation` 分开记录，
    共享模块本身不自动连接服务器。
-4. **渲染器解析**：需要时使用与目标一致的 MathJax 版本和扩展条件，记录版本、公式数量、
-   唯一公式数和错误数；环境不可用时如实说明未执行，不用 API 写入成功代替。
+4. **渲染器解析**。以插件最终 TeX 和显示模式为输入，使用与目标一致的 MathJax 版本、
+   资源、Safe 策略和宏配置。已发布页面报错复查和候选验证分别执行以下两项。
+
+   - **逐页冷启动**。每页从独立的基础上下文开始，按 `body.view` 的数学宏原顺序解析。
+     待核实扩展不提前预载，保留公式自身的显式 `\require` 和目标支持的按需加载。
+     记录报错和相关扩展首次加载的宏序号。
+   - **公式独立解析**。每个输入从与逐页冷启动相同的初态开始，隔离其他公式留下的
+     扩展、宏、环境和标签等状态。同一运行条件下可按完全一致的最终 TeX 和显示模式
+     去重，并映射回全部出现位置。复用上下文时须确认每次解析前与初态一致。
+     状态变化后重建上下文，无法证明初态一致时逐式新建。
+
+   有证据支持的目标预载条件另作对照，预载通过只覆盖该条件。以 MathJax 2.7.9 为例，
+   前面的 `\tag` 可按需加载 `AMSmath`，使后面未声明依赖的 `\tfrac` 暂时通过。
+   候选用相同条件复测，并核对符号、颜色作用域、行列和跨度等语义。
+   分别记录各条件的版本、配置、初始扩展、资源哈希、页数、公式数、去重数和报错位置。
+   渲染器或必要配置不可用时记录未运行或待核实，离线解析与实际浏览器验收分开记录。
 5. **页面效果与性能**：storage/view 回读和浏览器显示、加载性能分别记录；公网效果由实际
    公网环境确认。用户选择自行验收时，不擅自追加页面测试或宣称已完成。
 
 回归用例位于 `scripts/test/selftest.py` 的 `TestMathCompatibilityRules` 和
-`TestMathCompatibilityIntegration`，覆盖共享规则、三个入口、写入前阻断与幂等性。
+`TestMathCompatibilityIntegration`，覆盖命令与环境依赖、声明顺序、结构复核、条件消息、
+三个入口及确认、写入前阻断与幂等性。未知命令继续保留，不建立“未列出即禁止”的规则。

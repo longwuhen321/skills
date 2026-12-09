@@ -42,7 +42,9 @@ from common import (SKILL_ROOT, build_block_template, build_toc_macro,
                     contains_toc_macro, fetch_page, get_heading_math_mode,
                     get_toc_target_macro, inline_math_content, load_config,
                     normalize_heading_inline_math, request_with_retry,
-                    validate_toc_macro_parameters)
+                    validate_toc_macro_parameters, update_page_storage,
+                    page_revision, storage_equivalent, PageWriteError,
+                    collect_paginated_results, resolve_attachment_owner)
 from debug_utils import cleanup_debug
 from gliffy_diagrams import mermaid_blocks, publish_diagrams, published_view_matches, same_storage
 from math_compat import MathCompatibilityError, normalize_math_storage
@@ -174,9 +176,16 @@ class MarkdownImporter:
         self._prepared_storage = {}
         self._validated_snapshot = None
         self._validated_scope = None
+        self._verified_pages = {}
+        self._last_write = None
         # 调试目录统一放在 skill 目录下
         self.debug_dir = os.path.join(SKILL_ROOT, 'logs', 'import')
         os.makedirs(self.debug_dir, exist_ok=True)
+        server_key = hashlib.sha256(
+            (self.base_url + '|' + self.space_key).encode('utf-8')).hexdigest()[:16]
+        self._deployment_path = Path(self.debug_dir) / f'deployment_{server_key}.json'
+        self._deployments = (json.loads(self._deployment_path.read_text(encoding='utf-8'))
+                             if self._deployment_path.exists() else {})
         if cleanup_logs:
             cleanup_debug(os.path.join(SKILL_ROOT, 'logs'),
                           int(debug_cfg.get('max_size_mb', 50)),
@@ -993,6 +1002,8 @@ class MarkdownImporter:
         if self._page_records is None:
             return
         page_id = str(page_id)
+        if page_id in self._verified_pages:
+            parent_id = self._verified_pages[page_id]['parent_id']
         self._page_records = [r for r in self._page_records
                               if str(r.get('id')) != page_id]
         self._page_records.append({
@@ -1069,29 +1080,84 @@ class MarkdownImporter:
         }
         if parent_id:
             payload["ancestors"] = [{"id": parent_id}]
+        self._last_write = {'state': 'uncertain', 'page_id': None}
         try:
             response = request_with_retry(self.session, 'POST', url, json=payload, headers=self.headers)
             response.raise_for_status()
-            return response.json()['id'], 1
+            page_id = str(response.json()['id'])
+            self._last_write['page_id'] = page_id
+            page = fetch_page(self.session, self.base_url, page_id)
+            if (str(page['page_id']) != page_id or page['title'] != title
+                    or page['space_key'] != self.space_key or page['version'] != 1
+                    or page['parent_id'] != (str(parent_id) if parent_id else None)
+                    or not storage_equivalent(content, page['storage'], self.space_key)):
+                raise PageWriteError('conflict', '新建页面回读与候选不一致', page)
+            self._verified_pages[page_id] = page
+            self._last_write = {'state': 'verified', **page_revision(page)}
+            self._record_deployment(page_id, None)
+            return page_id, page['version']
         except Exception as e:
             print(f"页面创建失败: {e}")
             if hasattr(e, 'response') and e.response is not None:
                 print(e.response.text)
             return None, None
 
-    def _fetch_latest_version(self, page_id):
-        """拉取页面当前最新版本号，供 409 版本冲突时重试"""
-        url = f"{self.base_url}/rest/api/content/{page_id}"
-        try:
-            response = request_with_retry(self.session, 'GET', url,
-                                          params={'expand': 'version'}, headers=self.headers,
-                                          retry_on=(429, 500, 502, 503, 504))
-            response.raise_for_status()
-            return response.json()['version']['number']
-        except Exception:
-            return None
+    def _check_deployment(self, page):
+        previous = self._deployments.get(str(page['page_id']))
+        if previous:
+            if previous.get('requires_review'):
+                raise ValueError('该页含发布专用转换，需按发布记录审核候选，禁止旧流程整页覆盖')
+            if previous['remote'] != page_revision(page):
+                raise ValueError('远端与发布记录不一致；先核实并更新记录，禁止覆盖已有修正')
 
-    def _update_page(self, page_id, title, content, version_number, ancestors=None):
+    def _record_deployment(self, page_id, md_path):
+        page = self._verified_pages.get(str(page_id))
+        if page is None:
+            raise ValueError('缺少已回读页面，不能记录完成')
+        record = dict(self._deployments.get(str(page_id), {}))
+        attachments = self._remote_attachment_state(page)
+        if md_path and 'attachments' in record and record['attachments'] != attachments:
+            raise ValueError('附件在写后核验期间发生变化，不能记录完成')
+        record.update(remote=page_revision(page),
+                      attachments=attachments,
+                      source_md_sha256=(hashlib.sha256(Path(md_path).read_bytes()).hexdigest()
+                                        if md_path else record.get('source_md_sha256')),
+                      conversion={'math_profile': 'confluence-mathjax-2.7.9',
+                                  'heading_math_mode': self.heading_math_mode,
+                                  'toc_target_macro': self.toc_target_macro})
+        record.setdefault('navigation_policy', 'preserve')
+        record.setdefault('transformations', [])
+        record.setdefault('requires_review', False)
+        self._deployments[str(page_id)] = record
+        temporary = self._deployment_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(self._deployments, ensure_ascii=False, indent=2)
+                             + '\n', encoding='utf-8', newline='\n')
+        temporary.replace(self._deployment_path)
+
+    def _remote_attachment_state(self, page):
+        references, records = set(), {}
+        for attachment in BeautifulSoup(page['storage'], 'html.parser').find_all('ri:attachment'):
+            owner = attachment.find('ri:page')
+            owner_id = resolve_attachment_owner(
+                self.session, self.base_url, page['page_id'], page['space_key'],
+                owner.attrs if owner is not None else None)
+            references.add((owner_id, attachment.get('ri:filename', '')))
+        result = []
+        for owner_id, filename in sorted(references):
+            if owner_id not in records:
+                records[owner_id] = collect_paginated_results(
+                    self.session, f'{self.base_url}/rest/api/content/{owner_id}/child/attachment',
+                    base_url=self.base_url, params={'expand': 'version', 'limit': 200})
+            matches = [a for a in records[owner_id] if a.get('title') == filename]
+            if len(matches) != 1:
+                raise ValueError(f'附件不存在或不唯一: {owner_id}/{filename}')
+            row = matches[0]
+            result.append({'page_id': owner_id, 'id': str(row['id']), 'filename': filename,
+                           'version': row['version']['number'], 'size': row['extensions']['fileSize']})
+        return result
+
+    def _update_page(self, page_id, title, content, version_number, ancestors=None,
+                     source=None):
         """通过 Confluence REST API 更新已有页面，返回 (page_id, new_version) 或 (None, None)
 
         版本冲突 (409) 默认拒绝覆盖；仅 ``--force`` 拉取最新版本重试一次。
@@ -1101,33 +1167,41 @@ class MarkdownImporter:
                    int/str = 移到指定父页面下。
         """
         self._save_debug_file(content, "before_upload")
-        url = f"{self.base_url}/rest/api/content/{page_id}"
-        payload = {
-            "version": {"number": version_number + 1},
-            "type": "page",
-            "title": title,
-            "body": {"storage": {"value": content, "representation": "storage"}}
-        }
-        if ancestors is not None:
-            if isinstance(ancestors, (list, tuple)):
-                payload["ancestors"] = [{"id": a} for a in ancestors]
-            else:
-                payload["ancestors"] = [{"id": ancestors}]
+        self._last_write = {'state': 'not_started', 'page_id': str(page_id)}
         try:
-            response = request_with_retry(self.session, 'PUT', url, json=payload, headers=self.headers)
-            if response.status_code == 409:
-                latest = self._fetch_latest_version(page_id)
-                if latest is not None and self.force:
-                    print(f"⚠️ 版本冲突（v{version_number + 1}），--force 使用最新 v{latest} 重试...")
-                    payload["version"]["number"] = latest + 1
-                    response = request_with_retry(self.session, 'PUT', url,
-                                                  json=payload, headers=self.headers)
-                else:
-                    print("❌ 页面已被并发修改；默认不覆盖。确认覆盖时显式传 --force。")
-                    return None, None
-            response.raise_for_status()
-            return response.json()['id'], payload["version"]["number"]
+            if source is None:
+                source = self._verified_pages.get(str(page_id))
+            if source is None:
+                source = fetch_page(self.session, self.base_url, page_id)
+                self._check_deployment(source)
+                source = dict(source, version=version_number)
+            elif str(page_id) not in self._verified_pages:
+                self._check_deployment(source)
+            if str(source['page_id']) != str(page_id) or source['space_key'] != self.space_key:
+                raise ValueError('源页面 ID 或空间与导入范围不一致')
+            try:
+                verified = update_page_storage(
+                    self.session, self.base_url, source, content, title=title,
+                    ancestors=ancestors, headers=self.headers, return_page=True)
+            except PageWriteError as exc:
+                if not self.force or exc.status_code != 409 or exc.current is None:
+                    raise
+                latest = exc.current
+                if any(page_revision(source)[k] != page_revision(latest)[k]
+                       for k in ('page_id', 'title', 'space_key', 'parent_id')):
+                    raise
+                print(f"⚠️ --force 从已核实的最新 v{latest['version']} 重试一次")
+                verified = update_page_storage(
+                    self.session, self.base_url, latest, content, title=title,
+                    ancestors=ancestors, headers=self.headers, return_page=True)
+            self._verified_pages[str(page_id)] = verified
+            self._last_write = {'state': 'verified', **page_revision(verified)}
+            self._record_deployment(page_id, None)
+            return str(verified['page_id']), verified['version']
         except Exception as e:
+            self._last_write['state'] = getattr(e, 'state',
+                'verified_record_failed' if self._last_write['state'] == 'verified' else 'not_started')
+            self._last_write['reason'] = str(e)
             print(f"页面更新失败: {e}")
             if hasattr(e, 'response') and e.response is not None:
                 print(e.response.text)
@@ -1213,15 +1287,27 @@ class MarkdownImporter:
         return toc_macro + html_content
 
     def _finish_page_body(self, html_content, md_path, page_id, title, version,
-                          *, deferred=False, ancestors=None):
+                          *, deferred=False, ancestors=None, source=None):
         """Resolve page-owned assets. A new page already holds the readable source fallback."""
         has_diagrams = any(mermaid_blocks(html_content))
         try:
             previous = html_content
             if deferred:
+                self._last_write = {'state': 'not_started', 'page_id': str(page_id)}
                 existing = fetch_page(self.session, self.base_url, page_id)
                 if existing['version'] != version and not self.force:
                     raise ValueError('图表处理前页面版本已变化')
+                source = source or dict(existing, version=version)
+                expected, current = page_revision(source), page_revision(existing)
+                if expected != current:
+                    identity = ('page_id', 'title', 'space_key', 'parent_id')
+                    if not (self.force and expected['version'] != current['version']
+                            and all(expected[k] == current[k] for k in identity)):
+                        raise ValueError('图表处理前页面身份、版本或正文哈希已变化')
+                if (str(existing['page_id']) != str(page_id)
+                        or existing['space_key'] != self.space_key):
+                    raise ValueError('图表页面 ID 或空间与导入范围不一致')
+                self._check_deployment(existing)
                 version = existing['version']
                 previous = existing['storage']
             if has_diagrams and not self._validated_target_unchanged():
@@ -1237,20 +1323,26 @@ class MarkdownImporter:
             changed = candidate != previous
             if deferred:
                 changed = ancestors is not None or existing['title'] != title or not same_storage(previous, candidate)
-            if changed:
+            if changed or deferred:
                 extra = {'ancestors': ancestors} if ancestors is not None else {}
-                updated, number = self._update_page(page_id, title, candidate, version, **extra)
+                if deferred:
+                    extra['source'] = source
+                updated, number = self._update_page(
+                    page_id, title, candidate if changed else previous, version, **extra)
                 if not updated:
                     return version, False
                 version = number
             if has_diagrams and not errors:
                 saved = fetch_page(self.session, self.base_url, page_id,
-                                   expand='version,space,body.storage,body.view')
-                if (saved['version'] != version or not published_view_matches(
+                                   expand='version,space,ancestors,body.storage,body.view')
+                if (saved['version'] != version
+                        or page_revision(saved) != page_revision(self._verified_pages[str(page_id)])
+                        or not published_view_matches(
                         candidate, saved['raw']['body']['view']['value'], page_id)):
                     raise ValueError('发布版本或正文中的 Gliffy 图表未通过回读核对')
             return version, not errors
         except (requests.RequestException, ValueError, KeyError, OSError) as exc:
+            self._last_write['reason'] = str(exc)
             print(f'❌ {title} 附件或正文核验失败：{exc}')
             return version, False
 
@@ -1314,6 +1406,9 @@ class MarkdownImporter:
             print("❌ 导入存在附件失败，任务未完整完成。")
             return False
 
+        if not self._validated_target_unchanged():
+            return False
+        self._record_deployment(page_id, source_path)
         print(f"✅ 导入完成: {upload_path} → {title} (ID: {page_id})")
         return page_id
 
@@ -1472,6 +1567,24 @@ class MarkdownImporter:
             'completed': False,
             'children': [],
         }
+        if existing_id:
+            try:
+                source = fetch_page(self.session, self.base_url, existing_id)
+                record = self._record_for_id(existing_id) or {}
+                if (str(source['page_id']) != str(existing_id)
+                        or source['title'] != title or source['version'] != existing_version
+                        or source['space_key'] != self.space_key
+                        or source['parent_id'] != record.get('parent_id')):
+                    raise ValueError('页面身份或版本与索引不一致')
+                self._check_deployment(source)
+                plan['source'] = page_revision(source)
+            except Exception as exc:
+                plan['status'] = 'error'
+                plan['reason'] = str(exc)
+                print(f'❌ 无法建立页面基线 {title}: {exc}')
+        if plan['md_path'] and Path(plan['md_path']).is_file():
+            plan['source_md_sha256'] = hashlib.sha256(
+                Path(plan['md_path']).read_bytes()).hexdigest()
         child_parent_id = existing_id if lookup == LOOKUP_FOUND else None
         child_parent_pending = lookup != LOOKUP_FOUND
         plan['children'] = [self._build_plan(
@@ -1551,6 +1664,36 @@ class MarkdownImporter:
             return {'title': plan['title'], 'status': 'failed',
                     'page_id': None, 'children': []}
 
+        def failed(reason):
+            print(f"❌ {plan['title']}: {reason}")
+            return {'title': plan['title'], 'status': 'failed',
+                    'page_id': plan.get('page_id'), 'children': []}
+
+        if plan.get('creation_pending'):
+            return failed('上次新建状态待核实；请重新读取服务器并生成计划，不能重复新建')
+        md_path = plan.get('md_path')
+        expected_hash = plan.get('source_md_sha256')
+        if md_path and not expected_hash:
+            return failed('计划缺少源 Markdown 哈希；请重新生成只读计划')
+        if md_path and expected_hash:
+            try:
+                if hashlib.sha256(Path(md_path).read_bytes()).hexdigest() != expected_hash:
+                    return failed('Markdown 与审核计划哈希不一致')
+            except OSError as exc:
+                return failed(str(exc))
+        if plan.get('page_id') and (plan.get('completed') or plan['status'] == 'keep'):
+            try:
+                current = fetch_page(self.session, self.base_url, plan['page_id'])
+                expected = plan.get('verified') or plan.get('source')
+                if expected is None or page_revision(current) != expected:
+                    return failed('完成记录或保留页面的版本/哈希变化，需重新核实')
+                if (plan.get('completed') and self._remote_attachment_state(current)
+                        != plan.get('verified_attachments', [])):
+                    return failed('已完成页面的附件身份、版本或大小变化，需重新核实')
+                self._verified_pages[str(plan['page_id'])] = current
+            except Exception as exc:
+                return failed(str(exc))
+
         if plan.get('completed'):
             page_id = plan.get('page_id')
             if page_id:
@@ -1566,6 +1709,7 @@ class MarkdownImporter:
         existing_id = plan.get('page_id')
         existing_version = plan.get('version')
         if status == 'keep':
+            plan['verified'] = page_revision(self._verified_pages[str(existing_id)])
             plan['completed'] = True
             if checkpoint:
                 checkpoint()
@@ -1614,6 +1758,10 @@ class MarkdownImporter:
                 return {'title': title, 'status': 'failed',
                         'page_id': None, 'children': []}
 
+        if existing_id:
+            source = plan.get('verified') or plan.get('source')
+            if source is None:
+                return failed('旧计划缺少源正文哈希；请重新生成只读计划')
         deferred = bool(existing_id and not synthetic and any(mermaid_blocks(html_content)))
         if deferred:
             page_id, current_version = existing_id, existing_version
@@ -1621,16 +1769,22 @@ class MarkdownImporter:
             if status == 'move':
                 page_id, current_version = self._update_page(
                     existing_id, title, html_content, existing_version,
-                    ancestors=target_parent if target_parent is not None else [])
+                    ancestors=target_parent if target_parent is not None else [], source=source)
             else:
                 page_id, current_version = self._update_page(
-                    existing_id, title, html_content, existing_version)
+                    existing_id, title, html_content, existing_version, source=source)
         else:
+            plan['creation_pending'] = True
+            if checkpoint:
+                checkpoint()
             page_id, current_version = self._create_page(
                 title, html_content,
                 target_parent if target_parent is not None else parent_id)
 
         if not page_id:
+            plan['write_result'] = self._last_write
+            if checkpoint:
+                checkpoint()
             print(f"❌ 失败: {title}")
             for c in plan['children']:
                 print(f"⏭️ 跳过 {c['title']}（父级失败）")
@@ -1639,7 +1793,10 @@ class MarkdownImporter:
         # Persist identity immediately: if attachment conversion fails, resume updates
         # this page instead of creating a duplicate.
         plan['page_id'] = page_id
+        plan.pop('creation_pending', None)
         plan['version'] = current_version
+        if str(page_id) in self._verified_pages:
+            plan['verified'] = page_revision(self._verified_pages[str(page_id)])
         if not deferred:
             plan['status'] = 'update'
         if checkpoint:
@@ -1655,12 +1812,16 @@ class MarkdownImporter:
                 ancestors = target_parent if target_parent is not None else []
             current_version, body_ok = self._finish_page_body(
                 html_content, plan['md_path'], page_id, title, current_version,
-                deferred=deferred, ancestors=ancestors)
+                deferred=deferred, ancestors=ancestors,
+                source=source if deferred else None)
             if current_version != plan['version']:
                 plan['version'] = current_version
                 plan['status'] = 'update'
-                if checkpoint:
-                    checkpoint()
+            if str(page_id) in self._verified_pages:
+                plan['verified'] = page_revision(self._verified_pages[str(page_id)])
+            plan['write_result'] = self._last_write
+            if checkpoint:
+                checkpoint()
             if not body_ok:
                 return {'title': title, 'status': 'failed', 'page_id': page_id, 'children': []}
             if self.failed_images:
@@ -1674,7 +1835,12 @@ class MarkdownImporter:
                 self.data_images_skipped = 0
 
         self._remember_page(page_id, title, current_version, target_parent)
+        if source_path and hashlib.sha256(Path(source_path).read_bytes()).hexdigest() != expected_hash:
+            return failed('写入期间源 Markdown 发生变化，保留已提交状态但不记完成')
+        self._record_deployment(page_id, source_path)
+        plan['verified_attachments'] = self._deployments[str(page_id)]['attachments']
         plan['completed'] = True
+        plan['write_result'] = self._last_write
         if checkpoint:
             checkpoint()
         children = [self._execute_plan(c, page_id, checkpoint)
@@ -1692,9 +1858,12 @@ class MarkdownImporter:
             self._print_results(c, prefix + '  ')
 
     def _write_tree_checkpoint(self, path, document):
-        Path(path).write_text(
+        path = Path(path)
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(
             json.dumps(document, ensure_ascii=False, indent=2) + '\n',
-            encoding='utf-8')
+            encoding='utf-8', newline='\n')
+        temporary.replace(path)
 
     def _new_tree_checkpoint(self, root_dir, plan):
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -1702,9 +1871,10 @@ class MarkdownImporter:
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / 'tree_plan.json'
         document = {
-            'format_version': 1,
+            'format_version': 2,
             'space_key': self.space_key,
             'root_dir': str(Path(root_dir).resolve()),
+            'source_snapshot': self._snapshot_target(root_dir),
             'plan': plan,
         }
         self._write_tree_checkpoint(path, document)
@@ -1716,8 +1886,8 @@ class MarkdownImporter:
             document = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f'❌ 无法读取恢复计划 {path}: {exc}') from exc
-        if document.get('format_version') != 1 or not isinstance(document.get('plan'), dict):
-            raise SystemExit(f'❌ 恢复计划格式不受支持: {path}')
+        if document.get('format_version') != 2 or not isinstance(document.get('plan'), dict):
+            raise SystemExit(f'❌ 恢复计划缺少新版基线契约，请保留旧计划并重新生成: {path}')
         if document.get('space_key') != self.space_key:
             raise SystemExit(
                 f"❌ 恢复计划空间 {document.get('space_key')} 与当前空间 {self.space_key} 不一致")
@@ -1747,6 +1917,13 @@ class MarkdownImporter:
             checkpoint_path, document = self._load_tree_checkpoint(resume_file)
             plan = document['plan']
             old_root = Path(document['root_dir']).resolve()
+            try:
+                if document.get('source_snapshot') != self._snapshot_target(old_root):
+                    print('❌ 恢复计划的源文件或附件快照缺失/变化，请重新审核并生成计划。')
+                    return False
+            except OSError as exc:
+                print(f'❌ 无法核实恢复计划源文件与附件: {exc}')
+                return False
             prepared = self._prepare_upload_target(old_root)
             if prepared is None:
                 return False
@@ -1807,6 +1984,9 @@ class MarkdownImporter:
         self._print_results(results)
         if self._result_has_failure(results):
             print(f"❌ 树导入存在失败；可用 --resume {checkpoint_path} 继续。")
+            return False
+        if document['source_snapshot'] != self._snapshot_target(document['root_dir']):
+            print('❌ 执行期间源文件或附件变化，保留已提交记录但不宣称整树完成。')
             return False
         print("✅ 树导入完成。")
         return True

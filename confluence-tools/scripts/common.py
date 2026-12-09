@@ -7,11 +7,13 @@
 """
 
 import html
+import hashlib
 import os
 import re
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from urllib.parse import urljoin
 
 from config_parser import ConfigParseError, parse_config_text
@@ -49,6 +51,23 @@ TOC_ALLOWED_PARAMETERS = TOC_BOOLEAN_PARAMETERS | {
 
 class MacroConversionError(ValueError):
     """目录宏结构或配置不满足安全转换条件。"""
+
+
+def build_children_macro(space_key, title):
+    """Build native child-page navigation for an already verified parent page.
+
+    Separate from the page-heading TOC conversion/no-injection contract.
+    The DC page parameter is a typed ac:link, not a space:title string.
+    """
+    if not space_key or not title:
+        raise ValueError('原生子页目录需要已核实的空间和父页面标题')
+    return ('<ac:structured-macro ac:name="children" ac:schema-version="2" '
+            f'ac:macro-id="{uuid.uuid4()}"><ac:parameter ac:name="page">'
+            f'<ac:link><ri:page ri:space-key="{html.escape(space_key, quote=True)}" '
+            f'ri:content-title="{html.escape(title, quote=True)}" /></ac:link>'
+            '</ac:parameter><ac:parameter ac:name="excerpt">none</ac:parameter>'
+            '<ac:parameter ac:name="excerptType">none</ac:parameter>'
+            '</ac:structured-macro>')
 
 
 def get_toc_target_macro(common_config, legacy_toc_config=None):
@@ -414,7 +433,7 @@ def collect_space_pages(session, base_url, space_key, headers=None, page_size=20
     return [(row['id'], row['title'], row['version']) for row in records]
 
 
-def fetch_page(session, base_url, page_id, expand='body.storage,version,space'):
+def fetch_page(session, base_url, page_id, expand='body.storage,version,space,ancestors'):
     """拉取单个页面详情（storage 正文 + 版本 + 空间），返回 dict
 
     md_export / math_upgrade 共用。429 与瞬时 5xx 自动重试。
@@ -426,7 +445,7 @@ def fetch_page(session, base_url, page_id, expand='body.storage,version,space'):
                               retry_on=(429, 500, 502, 503, 504))
     resp.raise_for_status()
     data = resp.json()
-    return {
+    page = {
         'page_id': data['id'],
         'title': data['title'],
         'version': data['version']['number'],
@@ -434,17 +453,118 @@ def fetch_page(session, base_url, page_id, expand='body.storage,version,space'):
         'storage': data['body']['storage']['value'],
         'raw': data,
     }
+    if 'ancestors' in expand.split(','):
+        if not isinstance(data.get('ancestors'), list):
+            raise ValueError('页面响应缺少 ancestors，无法核实父级')
+        page['parent_id'] = (str(data['ancestors'][-1]['id'])
+                             if data['ancestors'] else None)
+    return page
 
 
-def update_page_storage(session, base_url, page_info, new_storage):
-    """以源页面版本为基准更新 storage，返回更新后的版本号。"""
-    url = f"{base_url}/rest/api/content/{page_info['page_id']}"
-    new_version = page_info['version'] + 1
+def page_revision(page):
+    """Small, credential-free identity/version/hash record for checkpoints."""
+    result = {key: page[key] for key in
+              ('page_id', 'title', 'space_key', 'parent_id', 'version')}
+    result['page_id'] = str(result['page_id'])
+    if result['parent_id'] is not None:
+        result['parent_id'] = str(result['parent_id'])
+    result['storage_sha256'] = (hashlib.sha256(page['storage'].encode('utf-8')).hexdigest()
+                                if 'storage' in page else page['storage_sha256'])
+    return result
+
+
+def resolve_attachment_owner(session, base_url, page_id, space_key, reference):
+    """Resolve an explicit attachment page; never fall back to the current page."""
+    if reference is None:
+        return str(page_id)
+    if reference.get('ri:content-id'):
+        return str(reference['ri:content-id'])
+    title = reference.get('ri:content-title')
+    space = reference.get('ri:space-key') or space_key
+    if not space:
+        space = fetch_page(session, base_url, page_id)['space_key']
+    if not title:
+        raise ValueError('附件所属页缺少 ID 或标题')
+    matches = [r for r in collect_space_page_records(session, base_url, space)
+               if r['title'] == title]
+    if len(matches) != 1:
+        raise ValueError('附件所属页面不存在或不唯一，禁止回退到当前页')
+    return str(matches[0]['id'])
+
+
+def storage_equivalent(expected, actual, space_key):
+    """Compare only observed XML serialization equivalences; never rewrite input."""
+    if expected == actual:
+        return True
+
+    def normalized(value):
+        # Preserve payload whitespace, comments, macro parameters and IDs.
+        # The server can trim final newlines outside the last element.
+        value = re.sub(r'<!\[CDATA\[.*?\]\]>|<!--.*?-->|&([A-Za-z][A-Za-z0-9]+);',
+                       lambda m: ('&#%d;' % html.entities.name2codepoint[m[1]])
+                       if m[1] and m[1] not in ('amp', 'lt', 'gt', 'quot', 'apos')
+                       and m[1] in html.entities.name2codepoint else m[0],
+                       value, flags=re.DOTALL)
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+        root = ET.fromstring('<root xmlns:ac="urn:ac" xmlns:ri="urn:ri">'
+                             + value + '</root>', parser=parser)
+        if len(root) and root[-1].tail and re.fullmatch(r'\n+', root[-1].tail):
+            root[-1].tail = None
+        for node in root.iter():
+            if node.tag == '{urn:ri}page' and node.get('{urn:ri}space-key') == space_key:
+                del node.attrib['{urn:ri}space-key']
+            attributes = sorted(node.attrib.items())
+            node.attrib.clear()
+            node.attrib.update(attributes)
+        return ET.tostring(root, encoding='unicode')
+
+    try:
+        return normalized(expected) == normalized(actual)
+    except ET.ParseError:
+        return False
+
+
+class PageWriteError(RuntimeError):
+    """A failed or unverified write. Callers must not blindly repeat it."""
+
+    def __init__(self, state, message, current=None, status_code=None):
+        super().__init__(message)
+        self.state = state
+        self.current = current
+        self.status_code = status_code
+
+
+def update_page_storage(session, base_url, page_info, new_storage, *, title=None,
+                        ancestors=None, headers=None, return_page=False):
+    """Guard the source, PUT once, then verify/reconcile by a fresh GET.
+
+    The legacy return value remains the verified version. Importers can request
+    the verified page to checkpoint its actual identity and storage hash.
+    """
+    source = page_revision(page_info)
+    current = fetch_page(session, base_url, source['page_id'])
+    current_revision = page_revision(current)
+    identity_keys = ('page_id', 'title', 'space_key', 'parent_id')
+    identity_matches = all(source[k] == current_revision[k] for k in identity_keys)
+    if source != current_revision:
+        status = 409 if identity_matches and source['version'] != current['version'] else None
+        raise PageWriteError('conflict', '源页面身份、版本或正文哈希已变化', current, status)
+    target_parent = current['parent_id']
+    if ancestors is not None:
+        parents = list(ancestors) if isinstance(ancestors, (list, tuple)) else [ancestors]
+        target_parent = str(parents[-1]) if parents else None
+    target_title = title if title is not None else current['title']
+    if (target_parent == current['parent_id'] and target_title == current['title']
+            and storage_equivalent(new_storage, current['storage'], current['space_key'])):
+        return current if return_page else current['version']
+
+    url = f"{base_url}/rest/api/content/{source['page_id']}"
+    new_version = current['version'] + 1
     payload = {
         'version': {'number': new_version},
-        'title': page_info['title'],
+        'title': target_title,
         'type': 'page',
-        'space': {'key': page_info['space_key']},
+        'space': {'key': current['space_key']},
         'body': {
             'storage': {
                 'value': new_storage,
@@ -452,11 +572,31 @@ def update_page_storage(session, base_url, page_info, new_storage):
             }
         },
     }
-    response = request_with_retry(session, 'PUT', url, json=payload)
-    if not response.ok:
-        print(f"  PUT 失败 ({response.status_code}): {response.text[:500]}")
-    response.raise_for_status()
-    return new_version
+    if ancestors is not None:
+        payload['ancestors'] = [{'id': str(p)} for p in parents]
+    status_code = None
+    try:
+        response = request_with_retry(session, 'PUT', url, json=payload, headers=headers)
+        status_code = response.status_code
+        response.raise_for_status()
+    except Exception:
+        # A timeout/5xx can occur after commit; evidence, not the response, decides.
+        pass
+    try:
+        after = fetch_page(session, base_url, source['page_id'])
+        revision = page_revision(after)
+    except Exception as exc:
+        raise PageWriteError('uncertain', '写后回读失败，提交状态待核实',
+                             status_code=status_code) from exc
+    target = dict(source, title=target_title, parent_id=target_parent)
+    if (all(revision[k] == target[k] for k in identity_keys)
+            and after['version'] == new_version
+            and storage_equivalent(new_storage, after['storage'], current['space_key'])):
+        return after if return_page else after['version']
+    if revision == source:
+        raise PageWriteError('not_committed', '回读确认本次正文未提交；未自动重试', after, status_code)
+    raise PageWriteError('conflict', '写后页面与候选不一致，停止并核实并发或转换差异',
+                         after, status_code)
 
 
 def get_child_pages(session, base_url, page_id):
